@@ -1,8 +1,9 @@
 # Workspace
 
-An infinite-canvas workspace in Rust: projects on the left as a tree (Obsidian-style),
-a blackboard in the middle with draggable, resizable widgets (text, sticky notes, images,
-and boards that contain other boards), and an inspector on the right.
+An infinite-canvas notes app in Rust that works directly on an **Obsidian vault**:
+a file tree on the left, notes rendered as pages, `.canvas` boards in the middle with
+cards, notes, images, groups, connections and boards nested inside boards, and an
+outline / backlinks / inspector panel on the right.
 
 One codebase runs as a **native desktop app** and in the **browser** (WebAssembly).
 Rendering goes through **wgpu**: DirectX 12 / Vulkan / Metal on desktop, WebGPU (WebGL2 fallback) on the web.
@@ -23,103 +24,94 @@ trunk serve          # http://127.0.0.1:8080
 trunk build --release   # static files in dist/, host anywhere
 ```
 
-Desktop data lives in `%APPDATA%\Workspace` (override with the `WORKSPACE_DATA` env var).
-The browser version saves to `localStorage`.
+## Vaults: plain files, edited in place
+
+A vault is any folder. Open one from the vault name at the top left (*Open folder as vault…*),
+or start the app with `WORKSPACE_VAULT=<folder>`. The last vault is reopened next time; the
+first run creates a small `Welcome` vault in `%APPDATA%\Workspace`.
+
+Nothing is converted or imported. The app reads and writes the same files Obsidian does:
+
+| What | On disk |
+|---|---|
+| Notes | `.md` files, with `[[wikilinks]]`, `![[embeds]]`, callouts, tasks, tables, frontmatter |
+| Boards | `.canvas` files ([JSON Canvas](https://jsoncanvas.org)). Unknown fields are kept, unchanged nodes are written back byte for byte, and both Obsidian's compact style and pretty-printed files keep their formatting |
+| Images | pasted / dropped images go to the attachments folder from `.obsidian/app.json` (default `_attachments`), named `Pasted image YYYYMMDDHHMMSS.png` like Obsidian |
+| Deleted files | moved to `.trash/` in the vault |
+| App state | cameras, open folders, last file: `.workspace/state.json` (has its own `.gitignore`) |
+
+Renaming a note or board rewrites the `[[links]]` and canvas file nodes that point to it.
+In Unity projects the matching `.meta` file is moved along, and `*.meta` files are hidden from the tree.
+Files changed by other programs (git, an editor, Obsidian) are picked up within ~2 s.
+
+App settings (recent vaults, fonts) live in `%APPDATA%\Workspace\config.json`
+(override the folder with `WORKSPACE_DATA`). `"text_font"` and `"code_font"` name any
+installed font (default Lato and Cascadia Code; `""` for the built-in ones); restart to apply. The browser version keeps its vault in `localStorage`.
 
 ## Controls
 
 | Action | How |
 |---|---|
+| Find / open a file | click it in the tree, or **Ctrl+O** |
+| Note: read / edit | **Ctrl+E** or the *Edit* button; edits save ~0.7 s after you stop typing |
+| Back / forward | **Alt+←/→**, mouse back/forward buttons, or the toolbar arrows |
+| Follow a link | click it; a link to a missing note creates the note |
 | Pan | drag empty space (any mouse button) |
 | Zoom | mouse wheel / pinch, around the pointer |
-| Select, move | click, drag |
-| Resize | drag the white handles; images keep their aspect on corners (hold **Shift** to free it) |
-| New note | double-click empty space, or **N** |
-| New text / board | **T** / **B**, the toolbar, or right-click |
-| Image | toolbar **+ Image**; drag image files onto the board (they land under the cursor); or **Ctrl+V** a screenshot, a copied image, or image files copied in Explorer (desktop) |
-| Paste text | **Ctrl+V** with no text field focused makes a note at the cursor (a pasted path to an image file imports the image) |
-| Edit text | double-click a note/text (or **Enter**); **Esc** to finish |
-| Enter a nested board | double-click it (or **Enter**), or click it in the sidebar tree |
-| Go up a level | **Esc** with nothing selected, or the breadcrumb |
-| Delete | **Delete** / **Backspace** |
+| Select, move | click, drag; dragging a group carries everything inside it |
+| Resize | drag the white handles; images keep their aspect (hold **Shift** to free it) |
+| Align / snap | moving or resizing snaps to other items' edges and centres, with violet guide lines; toolbar *Snap* turns that off, turns on grid snapping and sets the grid size (default 20). Hold **Ctrl** while dragging to place freely |
+| Connect | select an item, drag one of its four dots onto another item (or onto empty space for a new card) |
+| New card / text / group | double-click empty space or **N** / **T** / **G**, the toolbar, or right-click |
+| Put a file on a board | drag it from the tree onto the board |
+| Bookmark | right-click a file or folder in the tree → *Bookmark*; bookmarks list at the top of the tree. Shared with Obsidian (`.obsidian/bookmarks.json`) |
+| Image | toolbar *Image*; drag image files onto the board; **Ctrl+V** a screenshot, a copied image, or image files copied in Explorer. In a note being edited, pasting inserts `![[image]]` |
+| Edit card text | double-click (or **Enter**); **Esc** to finish |
+| Open a note / enter a nested board | double-click it (or **Enter**) |
+| Leave a nested board | **Esc** with nothing selected, or the breadcrumb |
+| Remove from board | **Delete** / **Backspace** (files stay in the vault) |
 | Fit everything in view | **F** |
-
-The inspector's *Load test* adds 1k–100k generated notes, which shows the sharding in action.
 
 ## Layout
 
 ```
 crates/
-  board_core/   platform-free model: projects, boards, widgets, chunked storage (unit-tested)
-  app/          eframe/egui app: canvas, renderer, panels, storage backends, web entry point
+  board_core/   platform-free model: vault index, links, JSON Canvas, chunked boards (unit-tested)
+  app/          eframe/egui app: canvas, renderer, markdown, panels, storage backends, web entry point
 ```
 
 `board_core` has no GPU, window or browser code, so it compiles unchanged everywhere and
-is tested with `cargo test -p board_core`.
+is tested with `cargo test -p board_core`. Set `WORKSPACE_TEST_VAULT=<folder>` to also check
+that every `.canvas` in a real vault survives a load/save round trip byte for byte.
 
-## How the big board stays fast: chunks
+## How big boards stay fast: chunks
 
-Each board is cut into a grid of 2048×2048 world-unit **chunks**
-(`crates/board_core/src/chunk.rs`, `board.rs`).
+On disk a board is one `.canvas` file. In memory it is cut into a grid of 2048×2048
+world-unit **chunks** (`crates/board_core/src/chunk.rs`, `board.rs`).
 
-* A widget lives in exactly one chunk: the one containing its **centre**. Widgets can stick out
-  of their cell, so each chunk also records the **bounds of what it holds** (a "loose grid").
-  Queries test those bounds, so they stay exact without copying a widget into several cells.
-* Every board has a small **index** (`index.json`) listing its chunks with bounds, widget
-  count and up to 24 **preview rects**. Opening a board reads only the index.
-* Per frame, the view rectangle picks the chunks it touches. Only those get loaded
-  (one file each); idle chunks are saved if edited, then evicted.
-* **Level of detail:** when a chunk is smaller than ~160 px on screen, the renderer
-  draws its preview rects from the index **without loading the chunk**. Zoomed all the way out
-  over 100k widgets, nothing is loaded at all. Text below ~5 px is drawn as grey bars.
-* World coordinates are `f64` and converted to screen space relative to the camera, so things
-  don't jitter even millions of units from the origin.
-* Saves are incremental: only edited chunks get rewritten (every ~1.5 s, and on exit).
+* A widget lives in the chunk containing its **centre**. Each chunk also records the bounds of
+  what it holds (a "loose grid"), so view and hit queries stay exact.
+* Per frame, the view rectangle picks the chunks it touches; only their widgets are drawn.
+* **Level of detail:** when a chunk is smaller than ~160 px on screen it is drawn from a summary
+  of up to 24 coloured rects. Text below ~5 px is drawn as grey bars.
+* World coordinates are `f64`, converted relative to the camera, so nothing jitters far from the origin.
+* Boards load when first shown and unload when idle; edited boards are saved every ~1.5 s and on exit.
 
-On disk (desktop) the keys are plain files:
+## Nested boards
 
-```
-index.json                              projects list
-p/<project>/manifest.json               board tree of the project
-p/<project>/b/<board>/index.json        chunk directory for one board
-p/<project>/b/<board>/c/<x>_<y>.json    one chunk's widgets
-p/<project>/a/<asset>                   image bytes
-```
-
-## Nesting: who knows about which layer
-
-You asked whether each layer should only know about the next one, and whether something
-still needs to know about all of them. The design is both, split across two places
-(`crates/board_core/src/project.rs`):
-
-* **A board only knows its direct children.** A child appears on it as a `Board` widget,
-  which just holds the child's id. A board's chunks never contain grandchildren. Every
-  board also stores a link back to its parent (`BoardLink { board, widget }`).
-* **The project manifest knows the whole tree, as metadata only**: names and parent/child
-  links, never widgets. It stays small (one short entry per board), so the sidebar tree,
-  breadcrumbs, "is A above B" checks and cascading deletes are all done there without
-  loading any board's contents.
-* **Each nested board is a full board**: its own infinite plane, its own chunk grid, its own
-  camera. Going a level deeper costs nothing extra.
-* **Drawing nested boards is limited by screen size, not depth.** A board widget shows its
-  child's content fitted into it, which shows its own children, and so on, until a level
-  is under ~48 px on screen (hard cap 16). Usually that view is far enough out that the child
-  is drawn from its index previews, so previews hardly load any chunks.
-* **Cycles can't happen today**: "+ Board" always creates a new child. If you later add
-  "embed an existing board" or "move a board into another", check
-  `Project::is_ancestor_or_self` first. It walks the manifest, so it costs O(depth).
-* Deleting a board widget deletes that whole sub-tree (manifest entries and stored data).
+A board is shown inside another as a file node pointing at a `.canvas` file (Obsidian shows
+the same node as an embedded canvas). It draws the child board's content fitted into it, which
+draws its own nested boards, until a level is under ~48 px on screen (hard cap 16 levels, which
+also stops a board that contains itself).
 
 ## Known gaps / next steps
 
-* **Browser storage** is `localStorage` (~5 MB): fine for trying it out, too small for images
-  or big boards. Next step: IndexedDB or OPFS behind the same `Storage` trait.
-* **No undo/redo** yet, and only single selection (no box-select or multi-move).
-* **Orphaned images**: deleting an image widget leaves its asset file. A small GC pass can
-  sweep assets no widget references.
-* Rendering uses egui's tessellated shapes. That handles the thousands of widgets the chunk and
-  LOD system lets through. If you need much more on screen at once, the next step is a custom
-  instanced wgpu pass (`egui::PaintCallback`) for note/image quads.
-* Markdown in notes, links/arrows between widgets, and search are natural next features.
+* **Browser storage** is `localStorage` (~5 MB). Next step: IndexedDB / OPFS, or the
+  File System Access API to open a real folder.
+* **No undo/redo** yet, and single selection only (no box-select).
+* Markdown is rendered by the app itself: no HTML, math rendering, Dataview or other plugins.
+  `.base` files are listed but not shown.
+* Rendering uses egui's tessellated shapes. For far more on screen at once, the next step is
+  a custom instanced wgpu pass (`egui::PaintCallback`).
 * Debug builds on machines with the Vulkan SDK installed print a few validation messages
   at startup. They come from wgpu's validation layer and are harmless.

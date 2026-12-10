@@ -1,141 +1,111 @@
-//! Platform-independent model of the workspace: projects, nested boards,
-//! widgets, and the chunked (sharded) storage behind each board.
+//! Platform-independent model of the workspace: a vault of notes, boards and
+//! images, boards held as chunked (sharded) widget grids, and the JSON Canvas
+//! files they are stored in.
 //!
 //! Nothing in here knows about windows, GPUs or browsers, so it compiles
 //! unchanged for desktop and WebAssembly and is easy to unit-test.
 
 pub mod board;
+pub mod bookmarks;
+pub mod canvas_file;
 pub mod chunk;
 pub mod geom;
 pub mod ids;
+pub mod links;
 pub mod model;
-pub mod project;
 pub mod storage;
-pub mod workspace;
+pub mod vault;
 
 pub use board::{Board, Camera};
 pub use chunk::{ChunkCoord, ChunkInfo, PreviewRect};
 pub use geom::{Rect, V2};
-pub use ids::{AssetId, BoardId, IdGen, ProjectId, WidgetId};
-pub use model::{MIN_WIDGET_SIZE, Rgba, Widget, WidgetKind, palette};
-pub use project::{BoardLink, BoardMeta, Manifest, Project};
+pub use ids::{BoardId, IdGen, WidgetId};
+pub use model::{Edge, MIN_WIDGET_SIZE, Rgba, Side, Widget, WidgetKind, canvas_color, palette};
 pub use storage::{MemoryStorage, Storage};
-pub use workspace::{ProjectEntry, WorkspaceIndex};
+pub use vault::{FileKind, Vault};
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn note(ids: &mut IdGen, x: f64, y: f64) -> Widget {
+    fn card(ids: &mut IdGen, x: f64, y: f64) -> Widget {
         let rect = Rect::from_min_size(V2::new(x, y), V2::new(100.0, 100.0));
-        Widget::new(
-            ids.widget(),
-            rect,
-            WidgetKind::Note {
-                text: "hi".into(),
-                color: palette::NOTE_YELLOW,
-            },
-        )
+        let node = ids.canvas_id();
+        Widget::new(ids.widget(), node, rect, WidgetKind::Card { text: "hi".into() })
     }
 
     #[test]
-    fn widgets_survive_save_and_reload_chunked() {
-        let mut ids = IdGen::new(1);
-        let mut st = MemoryStorage::default();
-        let mut p = Project::create("P", &mut ids);
-        let root = p.root();
-        let far = note(&mut ids, 1_000_000.0, -1_000_000.0);
-        let far_id = far.id;
-        {
-            let b = p.board(root, &st).unwrap();
-            for i in 0..50 {
-                b.insert(note(&mut ids, i as f64 * 500.0, 0.0), &st);
-            }
-            b.insert(far, &st);
-            assert!(b.indexed_chunks() > 2);
-        }
-        p.save(&mut st).unwrap();
-
-        let mut p2 = Project::load(p.id(), &st).unwrap();
-        let b = p2.board(root, &st).unwrap();
-        assert_eq!(b.widget_count(), 51);
-        assert_eq!(b.loaded_chunks(), 0, "loading a board must not load its chunks");
-
-        // A view around the far widget only loads that one chunk.
-        let view = Rect::from_center_size(V2::new(1_000_050.0, -999_950.0), V2::new(400.0, 400.0));
-        let coords = b.chunks_in(&view);
-        assert_eq!(coords.len(), 1);
-        b.load_chunks(&coords, &st, 1);
-        assert_eq!(
-            b.widgets_in(&coords, &view)
-                .iter()
-                .map(|w| w.id)
-                .collect::<Vec<_>>(),
-            vec![far_id]
-        );
-    }
-
-    #[test]
-    fn moving_across_chunk_border_rehomes_widget() {
+    fn widgets_move_between_chunks() {
         let mut ids = IdGen::new(2);
-        let mut st = MemoryStorage::default();
-        let mut b = Board::new(ProjectId(1), BoardId(1));
-        let w = note(&mut ids, 0.0, 0.0);
-        let id = w.id;
-        b.insert(w, &st);
+        let mut b = Board::new(BoardId(1), "A.canvas".into());
+        let id = b.insert(card(&mut ids, 10.0, 10.0));
+        assert_eq!(b.chunk_count(), 1);
         b.widget_mut(id).unwrap().rect = Rect::from_min_size(V2::new(5000.0, 5000.0), V2::new(100.0, 100.0));
-        b.update_geometry(id, &st);
-        b.save(&mut st).unwrap();
-        assert_eq!(b.indexed_chunks(), 1, "old empty chunk is dropped from the index");
+        b.update_geometry(id);
+        assert_eq!(b.chunk_count(), 1, "old chunk emptied and dropped");
+        let probe = Rect::from_min_size(V2::new(4900.0, 4900.0), V2::new(400.0, 400.0));
+        assert_eq!(b.widgets_in(&b.chunks_in(&probe), &probe).len(), 1);
         assert_eq!(b.hit_test(V2::new(5050.0, 5050.0)), Some(id));
-        assert_eq!(b.hit_test(V2::new(50.0, 50.0)), None);
     }
 
     #[test]
-    fn widget_sticking_out_of_its_cell_is_still_found() {
+    fn overhanging_widget_is_found_from_a_neighbouring_cell() {
         let mut ids = IdGen::new(3);
-        let st = MemoryStorage::default();
-        let mut b = Board::new(ProjectId(1), BoardId(1));
-        // Centre in cell (0,0) but reaching far into cell (2,0).
-        let rect = Rect::from_min_max(V2::new(-3000.0, 0.0), V2::new(5000.0, 100.0));
-        let w = Widget::new(
+        let mut b = Board::new(BoardId(1), "A.canvas".into());
+        let node = ids.canvas_id();
+        let big = Widget::new(
             ids.widget(),
-            rect,
-            WidgetKind::Note {
-                text: String::new(),
-                color: palette::NOTE_BLUE,
-            },
+            node,
+            Rect::from_min_size(V2::new(1500.0, 0.0), V2::new(1200.0, 100.0)),
+            WidgetKind::Card { text: String::new() },
         );
-        let id = w.id;
-        b.insert(w, &st);
-        assert_eq!(b.hit_test(V2::new(4900.0, 50.0)), Some(id));
+        let id = b.insert(big);
+        b.refresh_summaries();
+        assert_eq!(b.hit_test(V2::new(2600.0, 50.0)), Some(id));
     }
 
     #[test]
-    fn nested_boards_cascade_delete_and_paths() {
+    fn groups_never_cover_what_is_inside_them() {
         let mut ids = IdGen::new(4);
-        let mut st = MemoryStorage::default();
-        let mut p = Project::create("P", &mut ids);
-        let r = Rect::from_min_size(V2::ZERO, V2::new(300.0, 200.0));
-        let (_, a) = p.add_board_widget(p.root(), r, "A", &mut ids, &st).unwrap();
-        let (_, b) = p.add_board_widget(a, r, "B", &mut ids, &st).unwrap();
-        let (_, c) = p.add_board_widget(b, r, "C", &mut ids, &st).unwrap();
-        p.board(c, &st).unwrap().insert(note(&mut ids, 0.0, 0.0), &st);
-        p.save(&mut st).unwrap();
+        let mut b = Board::new(BoardId(1), "A.canvas".into());
+        let inner = b.insert(card(&mut ids, 50.0, 50.0));
+        let node = ids.canvas_id();
+        let group = b.insert(Widget::new(
+            ids.widget(),
+            node,
+            Rect::from_min_size(V2::ZERO, V2::new(400.0, 400.0)),
+            WidgetKind::Group { label: "G".into() },
+        ));
+        assert_eq!(b.hit_test(V2::new(60.0, 60.0)), Some(inner));
+        assert_eq!(b.hit_test(V2::new(300.0, 300.0)), Some(group));
+        assert_eq!(b.widgets_inside(&b.widget(group).unwrap().rect.clone(), group), vec![inner]);
+    }
 
-        assert_eq!(p.path(c), vec![p.root(), a, b, c]);
-        assert!(p.is_ancestor_or_self(a, c));
-        assert!(!p.is_ancestor_or_self(c, a));
-
-        // Reload from storage, delete A from the "sidebar": B and C go too.
-        let mut p = Project::load(p.id(), &st).unwrap();
-        assert!(p.delete_board(a, &mut st));
-        p.save(&mut st).unwrap();
-        assert_eq!(p.board_count(), 1);
-        assert!(
-            st.map.keys().all(|k| !k.contains(&c.to_string())),
-            "child data removed"
-        );
-        assert_eq!(p.board(p.root(), &st).unwrap().widget_count(), 0);
+    /// Round-trip every board of a real vault: `WORKSPACE_TEST_VAULT=<folder> cargo test -p board_core real_vault -- --nocapture`
+    #[test]
+    fn real_vault_boards_round_trip() {
+        let Some(dir) = std::env::var_os("WORKSPACE_TEST_VAULT") else { return };
+        let dir = std::path::PathBuf::from(dir);
+        let mut checked = 0;
+        let mut stack = vec![dir.clone()];
+        while let Some(d) = stack.pop() {
+            for e in std::fs::read_dir(&d).unwrap().flatten() {
+                let p = e.path();
+                if p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')) {
+                    continue;
+                }
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.extension().is_some_and(|x| x == "canvas") {
+                    let bytes = std::fs::read(&p).unwrap();
+                    let b = canvas_file::parse(&bytes, BoardId(1), p.display().to_string(), &mut IdGen::new(1)).unwrap();
+                    let out = canvas_file::serialize(&b);
+                    assert!(out == bytes, "{} does not round-trip", p.display());
+                    println!("ok {} ({} nodes, {} edges)", p.display(), b.widget_count(), b.edges().len());
+                    checked += 1;
+                }
+            }
+        }
+        println!("{checked} boards round-trip exactly");
     }
 }

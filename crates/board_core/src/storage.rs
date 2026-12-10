@@ -1,94 +1,136 @@
-//! Key/value persistence. Each platform supplies its own [`Storage`]:
-//! files on desktop, browser storage on the web, memory in tests.
-//!
-//! Layout (keys are `/`-separated, so on desktop they map straight to folders):
-//!
-//! ```text
-//! index.json                          list of projects
-//! p/<project>/manifest.json           the board tree of a project (names + parent links only)
-//! p/<project>/b/<board>/index.json    chunk directory of one board (bounds, counts, previews)
-//! p/<project>/b/<board>/c/<x>_<y>.json   one chunk: the widgets whose centre lies in that cell
-//! p/<project>/a/<asset>               image bytes
-//! ```
+//! File access for a vault. Paths are vault-relative and `/`-separated
+//! (`Design/Mage Class.md`). Each platform supplies its own [`Storage`]: the real
+//! folder on desktop, browser storage on the web, memory in tests.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use serde::{Serialize, de::DeserializeOwned};
-
-use crate::chunk::ChunkCoord;
-use crate::ids::{AssetId, BoardId, ProjectId};
+/// One file or folder in the vault.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entry {
+    pub path: String,
+    pub is_dir: bool,
+}
 
 pub trait Storage {
-    fn read(&self, key: &str) -> Option<Vec<u8>>;
-    fn write(&mut self, key: &str, data: &[u8]) -> Result<(), String>;
-    fn delete(&mut self, key: &str);
-    /// Delete every key that starts with `prefix` (always a folder-like prefix ending in `/`).
-    fn delete_prefix(&mut self, prefix: &str);
-    /// Human-readable description of where data lives.
+    fn read(&self, path: &str) -> Option<Vec<u8>>;
+    /// Write a file, creating parent folders as needed.
+    fn write(&mut self, path: &str, data: &[u8]) -> Result<(), String>;
+    fn create_dir(&mut self, path: &str) -> Result<(), String>;
+    /// Move a file or folder. Parent folders of `to` are created.
+    fn rename(&mut self, from: &str, to: &str) -> Result<(), String>;
+    fn exists(&self, path: &str) -> bool;
+    /// Every file and folder, recursively, skipping anything whose name starts
+    /// with `.` (`.obsidian`, `.workspace`, `.trash`, `.git`).
+    fn list(&self) -> Vec<Entry>;
+    /// Modification time (ms since the epoch), to notice edits made by other programs.
+    fn modified(&self, path: &str) -> Option<u64>;
+    /// Human-readable description of where the vault lives.
     fn location(&self) -> String;
 }
 
-pub fn read_json<T: DeserializeOwned>(storage: &dyn Storage, key: &str) -> Option<T> {
-    let bytes = storage.read(key)?;
-    match serde_json::from_slice(&bytes) {
-        Ok(v) => Some(v),
-        Err(e) => {
-            log::warn!("corrupt {key}: {e}");
-            None
-        }
-    }
+pub fn parent(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(d, _)| d)
 }
 
-pub fn write_json<T: Serialize>(storage: &mut dyn Storage, key: &str, value: &T) -> Result<(), String> {
-    let bytes = serde_json::to_vec(value).map_err(|e| e.to_string())?;
-    storage.write(key, &bytes)
+pub fn file_name(path: &str) -> &str {
+    path.rsplit_once('/').map_or(path, |(_, f)| f)
 }
 
-pub mod keys {
-    use super::*;
+/// File name without its extension.
+pub fn stem(path: &str) -> &str {
+    let f = file_name(path);
+    f.rsplit_once('.').map_or(f, |(s, _)| s)
+}
 
-    pub fn workspace_index() -> String {
-        "index.json".to_owned()
-    }
-    pub fn project_prefix(p: ProjectId) -> String {
-        format!("p/{p}/")
-    }
-    pub fn manifest(p: ProjectId) -> String {
-        format!("p/{p}/manifest.json")
-    }
-    pub fn board_prefix(p: ProjectId, b: BoardId) -> String {
-        format!("p/{p}/b/{b}/")
-    }
-    pub fn board_index(p: ProjectId, b: BoardId) -> String {
-        format!("p/{p}/b/{b}/index.json")
-    }
-    pub fn chunk(p: ProjectId, b: BoardId, c: ChunkCoord) -> String {
-        format!("p/{p}/b/{b}/c/{}_{}.json", c.x, c.y)
-    }
-    pub fn asset(p: ProjectId, a: AssetId) -> String {
-        format!("p/{p}/a/{a}")
-    }
+pub fn extension(path: &str) -> String {
+    let f = file_name(path);
+    f.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default()
+}
+
+pub fn join(dir: &str, name: &str) -> String {
+    if dir.is_empty() { name.to_owned() } else { format!("{dir}/{name}") }
+}
+
+fn hidden(path: &str) -> bool {
+    path.split('/').any(|c| c.starts_with('.'))
 }
 
 /// In-memory storage, for tests and as a fallback when nothing else is available.
 #[derive(Default)]
 pub struct MemoryStorage {
-    pub map: BTreeMap<String, Vec<u8>>,
+    pub files: BTreeMap<String, Vec<u8>>,
+    pub dirs: BTreeSet<String>,
+    pub clock: u64,
+    pub mtimes: BTreeMap<String, u64>,
+}
+
+impl MemoryStorage {
+    fn add_parents(&mut self, path: &str) {
+        let mut p = parent(path);
+        while !p.is_empty() {
+            self.dirs.insert(p.to_owned());
+            p = parent(p);
+        }
+    }
 }
 
 impl Storage for MemoryStorage {
-    fn read(&self, key: &str) -> Option<Vec<u8>> {
-        self.map.get(key).cloned()
+    fn read(&self, path: &str) -> Option<Vec<u8>> {
+        self.files.get(path).cloned()
     }
-    fn write(&mut self, key: &str, data: &[u8]) -> Result<(), String> {
-        self.map.insert(key.to_owned(), data.to_vec());
+    fn write(&mut self, path: &str, data: &[u8]) -> Result<(), String> {
+        self.add_parents(path);
+        self.clock += 1;
+        self.mtimes.insert(path.to_owned(), self.clock);
+        self.files.insert(path.to_owned(), data.to_vec());
         Ok(())
     }
-    fn delete(&mut self, key: &str) {
-        self.map.remove(key);
+    fn create_dir(&mut self, path: &str) -> Result<(), String> {
+        self.add_parents(path);
+        self.dirs.insert(path.to_owned());
+        Ok(())
     }
-    fn delete_prefix(&mut self, prefix: &str) {
-        self.map.retain(|k, _| !k.starts_with(prefix));
+    fn rename(&mut self, from: &str, to: &str) -> Result<(), String> {
+        if self.exists(to) {
+            return Err(format!("{to} already exists"));
+        }
+        if let Some(data) = self.files.remove(from) {
+            self.mtimes.remove(from);
+            return self.write(to, &data);
+        }
+        if !self.dirs.contains(from) {
+            return Err(format!("{from} not found"));
+        }
+        let prefix = format!("{from}/");
+        let moved: Vec<String> = self.files.keys().filter(|k| k.starts_with(&prefix)).cloned().collect();
+        for k in moved {
+            let data = self.files.remove(&k).unwrap_or_default();
+            self.write(&format!("{to}/{}", &k[prefix.len()..]), &data)?;
+        }
+        let dirs: Vec<String> = self.dirs.iter().filter(|d| *d == from || d.starts_with(&prefix)).cloned().collect();
+        for d in dirs {
+            self.dirs.remove(&d);
+            self.dirs.insert(format!("{to}{}", &d[from.len()..]));
+        }
+        self.add_parents(to);
+        Ok(())
+    }
+    fn exists(&self, path: &str) -> bool {
+        self.files.contains_key(path) || self.dirs.contains(path)
+    }
+    fn list(&self) -> Vec<Entry> {
+        let dirs = self.dirs.iter().map(|d| Entry {
+            path: d.clone(),
+            is_dir: true,
+        });
+        let files = self.files.keys().map(|f| Entry {
+            path: f.clone(),
+            is_dir: false,
+        });
+        dirs.chain(files).filter(|e| !hidden(&e.path)).collect()
+    }
+    fn modified(&self, path: &str) -> Option<u64> {
+        self.mtimes.get(path).copied()
     }
     fn location(&self) -> String {
         "memory".to_owned()

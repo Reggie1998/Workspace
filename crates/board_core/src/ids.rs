@@ -16,20 +16,12 @@ macro_rules! id_type {
 }
 
 id_type!(
-    /// A project: one tree of boards.
-    ProjectId
-);
-id_type!(
-    /// A board (blackboard). Every nested board is a board of its own with its own chunk grid.
+    /// A loaded board (one `.canvas` file). Assigned per session by the vault.
     BoardId
 );
 id_type!(
     /// A widget placed on a board.
     WidgetId
-);
-id_type!(
-    /// A binary blob (image) stored next to a project.
-    AssetId
 );
 
 /// Collision-resistant id generator (splitmix64 over a time-derived seed).
@@ -59,16 +51,12 @@ impl IdGen {
         (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
     }
 
-    pub fn project(&mut self) -> ProjectId {
-        ProjectId(self.next_u64())
-    }
-    pub fn board(&mut self) -> BoardId {
-        BoardId(self.next_u64())
-    }
     pub fn widget(&mut self) -> WidgetId {
         WidgetId(self.next_u64())
     }
-    pub fn asset(&mut self) -> AssetId {
-        AssetId(self.next_u64())
+
+    /// A node/edge id for a `.canvas` file, in the 16-hex-digit style Obsidian uses.
+    pub fn canvas_id(&mut self) -> String {
+        format!("{:016x}", self.next_u64())
     }
 }

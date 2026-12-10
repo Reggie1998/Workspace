@@ -26,16 +26,6 @@ pub fn encode_png(img: &ColorImage) -> Option<Vec<u8>> {
     Some(out.into_inner())
 }
 
-pub const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp"];
-
-#[cfg(not(target_arch = "wasm32"))]
-pub fn is_image_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    IMAGE_EXTENSIONS
-        .iter()
-        .any(|ext| lower.ends_with(&format!(".{ext}")))
-}
-
 // ------------------------------------------------------------------ desktop
 
 /// Files currently on the clipboard (e.g. after "Copy" in Explorer).

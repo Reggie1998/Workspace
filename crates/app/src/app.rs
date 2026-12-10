@@ -1,19 +1,24 @@
 use std::sync::{Arc, Mutex};
 
 use board_core::{
-    BoardId, Camera, IdGen, Project, ProjectEntry, ProjectId, Rect, Storage, V2, Widget, WidgetId,
-    WidgetKind, WorkspaceIndex, palette,
+    BoardId, Camera, Edge, FileKind, IdGen, Rect, Storage, V2, Vault, Widget, WidgetId, WidgetKind,
+    storage::{file_name, join, parent, stem},
 };
 use eframe::egui::{self, Color32};
 use web_time::{Duration, Instant};
 
 use crate::images::{PendingImport, TextureCache, image_size};
+use crate::markdown::RunCache;
+use crate::notes::{NoteCache, NotePage};
 use crate::render::{DrawStats, Handle};
 
-/// How often edits are flushed to storage.
+/// How often board edits are flushed to disk.
 const SAVE_EVERY: Duration = Duration::from_millis(1500);
-/// Eviction thresholds, in frames (the app only renders on input/animation).
-const CHUNK_IDLE_FRAMES: u64 = 600;
+/// How often to look for changes made by other programs, if the OS file watcher
+/// couldn't be started (normally the watcher reports them as they happen).
+#[cfg(not(target_arch = "wasm32"))]
+const WATCH_EVERY: Duration = Duration::from_secs(2);
+/// Unloading thresholds, in frames (the app only renders on input/animation).
 const BOARD_IDLE_FRAMES: u64 = 1800;
 const TEXTURE_IDLE_FRAMES: u64 = 900;
 
@@ -22,22 +27,56 @@ pub const MAX_ZOOM: f64 = 40.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum NewWidget {
+    Card,
     Text,
     Note,
     Board,
+    Group,
+}
+
+/// What the middle of the window shows.
+#[derive(Clone, Debug, PartialEq)]
+pub enum View {
+    Empty,
+    Board(String),
+    Note(String),
+    Image(String),
+    File(String),
+}
+
+impl View {
+    pub fn path(&self) -> Option<&str> {
+        match self {
+            View::Empty => None,
+            View::Board(p) | View::Note(p) | View::Image(p) | View::File(p) => Some(p),
+        }
+    }
 }
 
 pub enum Drag {
     Pan,
+    /// Moving widgets (a group carries what's inside it). Positions are worked out
+    /// from where the drag started each frame, so snapping never accumulates drift.
     Move {
-        id: WidgetId,
-        last: V2,
+        ids: Vec<WidgetId>,
+        /// Each widget's rect when the drag started; the first one leads the snapping.
+        origins: Vec<Rect>,
+        start: V2,
+        /// Rects of the other widgets on screen, to align with.
+        targets: Vec<Rect>,
     },
     Resize {
         id: WidgetId,
         handle: Handle,
         start_rect: Rect,
         start: V2,
+        targets: Vec<Rect>,
+    },
+    /// Drawing a new edge from one widget's side.
+    Connect {
+        from: WidgetId,
+        side: board_core::Side,
+        to: egui::Pos2,
     },
 }
 
@@ -47,49 +86,131 @@ pub struct Editing {
 }
 
 pub enum Dialog {
-    RenameProject { id: ProjectId, name: String },
-    RenameBoard { id: BoardId, name: String },
-    DeleteProject { id: ProjectId, name: String },
+    Rename { path: String, name: String },
+    Trash { path: String },
+    NewFolder { dir: String, name: String },
+}
+
+pub struct Switcher {
+    pub query: String,
+    pub selected: usize,
 }
 
 /// Things the UI asks for; applied after the UI pass so nothing is borrowed twice.
 pub enum Action {
-    NewProject,
-    OpenProject(ProjectId),
-    OpenBoard(BoardId),
+    Open(String),
+    /// Step into a board shown on the current one (Esc steps back out).
+    Enter(String),
+    Back,
+    Forward,
     GoUp,
+    FollowLink { target: String, from: String },
     Add(NewWidget, Option<V2>),
+    AddFile { path: String, at: Option<V2> },
     PickImage(Option<V2>),
     Delete(WidgetId),
-    DeleteBoard(BoardId),
+    DeleteEdge(String),
     Edit(WidgetId),
     BringToFront(WidgetId),
     FitView,
-    Generate(usize),
+    ToggleEdit,
+    NewNote(String),
+    NewBoard(String),
     Dialog(Dialog),
+    QuickSwitcher,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    OpenVaultPicker,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    OpenVault(String),
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    Reveal(String),
+    /// Add (`on`) or remove a bookmark of a file or folder.
+    Bookmark { path: String, on: bool },
+    /// Unfold a folder and its parents in the file tree.
+    ShowFolder(String),
+}
+
+/// App settings (not vault data): which vaults were opened, and the fonts.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct AppConfig {
+    #[serde(default)]
+    pub vaults: Vec<String>,
+    #[serde(default)]
+    pub last: Option<String>,
+    /// Installed font for text, by family name ("" for the built-in one).
+    #[serde(default = "default_text_font")]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub text_font: String,
+    /// Installed font for code, by family name ("" for the built-in one).
+    #[serde(default = "default_code_font")]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub code_font: String,
+    /// Alignment guides and grid snapping while moving and resizing.
+    #[serde(default)]
+    pub snap: crate::snap::SnapSettings,
+}
+
+fn default_text_font() -> String {
+    "Lato".into()
+}
+
+fn default_code_font() -> String {
+    "Cascadia Code".into()
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            vaults: Vec::new(),
+            last: None,
+            text_font: default_text_font(),
+            code_font: default_code_font(),
+            snap: Default::default(),
+        }
+    }
 }
 
 pub struct WorkspaceApp {
     pub storage: Box<dyn Storage>,
+    pub vault: Vault,
+    pub vault_name: String,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub config: AppConfig,
     pub ids: IdGen,
-    pub index: WorkspaceIndex,
-    pub project: Option<Project>,
-    pub current: Option<BoardId>,
+    pub view: View,
+    back: Vec<View>,
+    forward: Vec<View>,
+    /// Boards we stepped into from, outermost first (the breadcrumb).
+    pub trail: Vec<String>,
+    pub note: Option<NotePage>,
+    pub notes: NoteCache,
+    pub runs: RunCache,
+    pub text_cache: crate::text_cache::TextCache,
     pub selected: Option<WidgetId>,
+    pub selected_edge: Option<String>,
     pub editing: Option<Editing>,
     pub drag: Option<Drag>,
     pub textures: TextureCache,
     pub frame: u64,
     pub stats: DrawStats,
+    /// Alignment guide lines to draw while a widget is being moved or resized.
+    pub guides: Vec<crate::snap::Guide>,
     pub canvas_rect: egui::Rect,
     pub pending_imports: Arc<Mutex<Vec<PendingImport>>>,
     pub dialog: Option<Dialog>,
+    pub switcher: Option<Switcher>,
     pub actions: Vec<Action>,
     pub message: Option<(String, Instant)>,
     /// Where (world) and on what the canvas context menu was opened.
     pub context_at: Option<V2>,
     pub context_target: Option<WidgetId>,
     last_save: Instant,
+    #[cfg(not(target_arch = "wasm32"))]
+    last_watch: Instant,
+    #[cfg(not(target_arch = "wasm32"))]
+    watcher: Option<crate::watch::DiskWatcher>,
+    #[cfg(not(target_arch = "wasm32"))]
+    egui_ctx: egui::Context,
     #[cfg(windows)]
     paste_watch: crate::media::PasteKeyWatch,
     #[cfg(target_arch = "wasm32")]
@@ -97,24 +218,33 @@ pub struct WorkspaceApp {
 }
 
 impl WorkspaceApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, storage: Box<dyn Storage>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, storage: Box<dyn Storage>, vault_name: String, config: AppConfig) -> Self {
         setup_style(&cc.egui_ctx);
         let seed = web_time::SystemTime::now()
             .duration_since(web_time::UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(0x1234_5678);
-
-        let index = WorkspaceIndex::load(&*storage);
         let pending_imports: Arc<Mutex<Vec<PendingImport>>> = Arc::default();
         #[cfg(target_arch = "wasm32")]
         let web_hooks = crate::media::WebHooks::install(pending_imports.clone(), cc.egui_ctx.clone());
+
+        let vault = Vault::open(&*storage);
         let mut app = Self {
             storage,
+            vault,
+            vault_name,
+            config,
             ids: IdGen::new(seed),
-            index,
-            project: None,
-            current: None,
+            view: View::Empty,
+            back: Vec::new(),
+            forward: Vec::new(),
+            trail: Vec::new(),
+            note: None,
+            notes: NoteCache::default(),
+            runs: RunCache::default(),
+            text_cache: Default::default(),
             selected: None,
+            selected_edge: None,
             editing: None,
             drag: None,
             textures: TextureCache::default(),
@@ -123,22 +253,53 @@ impl WorkspaceApp {
             canvas_rect: egui::Rect::NOTHING,
             pending_imports,
             dialog: None,
+            switcher: None,
             actions: Vec::new(),
             message: None,
+            guides: Vec::new(),
             context_at: None,
             context_target: None,
             last_save: Instant::now(),
+            #[cfg(not(target_arch = "wasm32"))]
+            last_watch: Instant::now(),
+            #[cfg(not(target_arch = "wasm32"))]
+            watcher: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            egui_ctx: cc.egui_ctx.clone(),
             #[cfg(windows)]
             paste_watch: Default::default(),
             #[cfg(target_arch = "wasm32")]
             web_hooks,
         };
-
-        match app.index.last_open.or(app.index.projects.first().map(|p| p.id)) {
-            Some(id) => app.open_project(id),
-            None => app.create_welcome_project(),
-        }
+        #[cfg(not(target_arch = "wasm32"))]
+        app.watch_vault();
+        app.start();
         app
+    }
+
+    /// Ask the OS to report changes in the vault folder.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn watch_vault(&mut self) {
+        let root = std::path::PathBuf::from(self.storage.location());
+        self.watcher = crate::watch::DiskWatcher::new(root, self.egui_ctx.clone());
+    }
+
+    /// Open the last file, seeding an empty vault with a welcome note and board.
+    fn start(&mut self) {
+        if self.vault.file_count() == 0 {
+            crate::welcome::seed(&mut self.vault, &mut *self.storage, &mut self.ids);
+        }
+        let first = self
+            .vault
+            .state
+            .last_open
+            .clone()
+            .filter(|p| self.vault.kind(p).is_some())
+            .or_else(|| ["Welcome.canvas", "Home.md", "README.md"].into_iter().find(|p| self.vault.kind(p).is_some()).map(str::to_owned))
+            .or_else(|| self.vault.files().find(|(_, k)| *k == FileKind::Note).map(|(p, _)| p.to_owned()));
+        if let Some(p) = first {
+            self.open(&p, false);
+        }
     }
 
     pub fn notify(&mut self, msg: impl Into<String>) {
@@ -147,333 +308,404 @@ impl WorkspaceApp {
         self.message = Some((msg, Instant::now()));
     }
 
-    // ---------------------------------------------------------------- projects
+    // ---------------------------------------------------------------- saving
 
     pub fn flush(&mut self) {
-        let mut errors = Vec::new();
-        if let Some(p) = &mut self.project
-            && let Err(e) = p.save(&mut *self.storage)
-        {
-            errors.push(e);
-        }
-        if let Err(e) = self.index.save(&mut *self.storage) {
-            errors.push(e);
-        }
-        if let Some(e) = errors.into_iter().next() {
+        self.save_note(true);
+        if let Err(e) = self.vault.save(&mut *self.storage) {
             self.notify(format!("Save failed: {e}"));
         }
         self.last_save = Instant::now();
     }
 
-    fn reset_view_state(&mut self) {
+    // ---------------------------------------------------------------- navigation
+
+    pub fn current_board(&self) -> Option<BoardId> {
+        match &self.view {
+            View::Board(p) => self.vault.known_board_id(p),
+            _ => None,
+        }
+    }
+
+    fn reset_selection(&mut self) {
         self.selected = None;
+        self.selected_edge = None;
         self.editing = None;
         self.drag = None;
     }
 
-    pub fn open_project(&mut self, id: ProjectId) {
-        if self.project.as_ref().is_some_and(|p| p.id() == id) {
+    /// Show a file. `remember`: push the current view on the back stack.
+    pub fn open(&mut self, path: &str, remember: bool) {
+        let Some(kind) = self.vault.kind(path) else {
+            self.notify(format!("{path} doesn't exist"));
+            return;
+        };
+        let view = match kind {
+            FileKind::Canvas => View::Board(path.to_owned()),
+            FileKind::Note => View::Note(path.to_owned()),
+            FileKind::Image => View::Image(path.to_owned()),
+            FileKind::Other => View::File(path.to_owned()),
+        };
+        if view == self.view {
             return;
         }
-        self.flush();
-        match Project::load(id, &*self.storage) {
-            Some(p) => {
-                let board = p
-                    .manifest
-                    .last_board
-                    .filter(|b| p.meta(*b).is_some())
-                    .unwrap_or(p.root());
-                self.project = Some(p);
-                self.index.last_open = Some(id);
-                self.reset_view_state();
-                self.open_board(board);
+        if remember && self.view != View::Empty {
+            self.back.push(self.view.clone());
+            self.forward.clear();
+        }
+        self.trail.clear();
+        self.show(view);
+    }
+
+    fn show(&mut self, view: View) {
+        self.save_note(true);
+        self.reset_selection();
+        self.note = None;
+        if let Some(p) = view.path() {
+            self.vault.set_last_open(p);
+            // Reveal the file in the tree.
+            let mut dir = parent(p);
+            while !dir.is_empty() {
+                self.vault.set_folder_open(dir, true);
+                dir = parent(dir);
+            }
+        }
+        match &view {
+            View::Note(p) => {
+                let text = self.vault.read_text(p, &*self.storage).unwrap_or_default();
+                let mut page = NotePage::new(p.clone(), text, self.storage.modified(p));
+                page.backlinks = self.vault.backlinks(p, &*self.storage);
+                self.note = Some(page);
+            }
+            View::Board(p) => {
+                let id = self.vault.board_id(p);
+                if let Some(b) = self.vault.board(id, &*self.storage, &mut self.ids) {
+                    if b.camera == Camera::default() && b.widget_count() > 0 && !self.vault.state.cameras.contains_key(p) {
+                        self.actions.push(Action::FitView);
+                    }
+                } else if let Some(e) = self.vault.board_error(p) {
+                    let msg = format!("Can't read {p}: {e}. It won't be changed.");
+                    self.notify(msg);
+                }
+            }
+            _ => {}
+        }
+        self.view = view;
+    }
+
+    pub fn can_go_back(&self) -> bool {
+        !self.back.is_empty()
+    }
+    pub fn can_go_forward(&self) -> bool {
+        !self.forward.is_empty()
+    }
+
+    fn go_back(&mut self) {
+        if let Some(v) = self.back.pop() {
+            self.forward.push(self.view.clone());
+            self.trail.clear();
+            self.show(v);
+        }
+    }
+
+    fn go_forward(&mut self) {
+        if let Some(v) = self.forward.pop() {
+            self.back.push(self.view.clone());
+            self.trail.clear();
+            self.show(v);
+        }
+    }
+
+    fn enter_board(&mut self, path: &str) {
+        let View::Board(cur) = self.view.clone() else { return };
+        if self.vault.kind(path) != Some(FileKind::Canvas) {
+            self.notify(format!("{path} doesn't exist"));
+            return;
+        }
+        let trail = {
+            let mut t = std::mem::take(&mut self.trail);
+            t.push(cur);
+            t
+        };
+        self.show(View::Board(path.to_owned()));
+        self.trail = trail;
+    }
+
+    /// Esc: leave the nested board we stepped into, else go back.
+    fn go_up(&mut self) {
+        let leaving = self.view.path().map(str::to_owned);
+        if let Some(parent_board) = self.trail.pop() {
+            let trail = std::mem::take(&mut self.trail);
+            self.show(View::Board(parent_board.clone()));
+            self.trail = trail;
+            // Select the widget we came out of.
+            if let (Some(leaving), Some(id)) = (leaving, self.current_board())
+                && let Some(b) = self.vault.loaded_board(id)
+            {
+                self.selected = b
+                    .all_widgets()
+                    .iter()
+                    .find(|w| matches!(&w.kind, WidgetKind::Board { path } if *path == leaving))
+                    .map(|w| w.id);
+            }
+        } else {
+            self.go_back();
+        }
+    }
+
+    fn follow_link(&mut self, target: &str, from: &str) {
+        let (file, heading) = match target.split_once('#') {
+            Some((f, h)) => (f, Some(h.to_owned())),
+            None => (target, None),
+        };
+        if file.is_empty() {
+            // `[[#Heading]]` inside the same note.
+            if let Some(n) = self.note.as_mut() {
+                n.scroll_to = heading;
+            }
+            return;
+        }
+        match self.vault.resolve(file, from) {
+            Some(path) => {
+                self.open(&path, true);
+                if let Some(n) = self.note.as_mut() {
+                    n.scroll_to = heading;
+                }
             }
             None => {
-                self.notify("That project's data is missing; removed it from the list.");
-                self.index.projects.retain(|e| e.id != id);
-                if self.index.last_open == Some(id) {
-                    self.index.last_open = None;
+                // Like Obsidian: following a link to a missing note creates it next to the linking file.
+                let name = file_name(file).trim_end_matches(".md");
+                let dir = if file.contains('/') { parent(file).to_owned() } else { parent(from).to_owned() };
+                let path = join(&dir, &format!("{name}.md"));
+                match self.vault.create_file(&path, b"", &mut *self.storage) {
+                    Ok(()) => {
+                        self.open(&path, true);
+                        if let Some(n) = self.note.as_mut() {
+                            n.editing = true;
+                            n.focus_editor = true;
+                        }
+                    }
+                    Err(e) => self.notify(format!("Could not create {path}: {e}")),
                 }
             }
         }
     }
 
-    pub fn create_project(&mut self, name: &str) -> ProjectId {
-        self.flush();
-        let p = Project::create(name, &mut self.ids);
-        let id = p.id();
-        let root = p.root();
-        self.index.projects.push(ProjectEntry {
-            id,
-            name: name.to_owned(),
-        });
-        self.index.last_open = Some(id);
-        self.project = Some(p);
-        self.reset_view_state();
-        self.open_board(root);
-        self.flush();
-        id
-    }
-
-    pub fn delete_project(&mut self, id: ProjectId) {
-        if self.project.as_ref().is_some_and(|p| p.id() == id) {
-            self.project = None;
-            self.current = None;
-            self.reset_view_state();
-        }
-        Project::delete_storage(id, &mut *self.storage);
-        self.index.projects.retain(|e| e.id != id);
-        if self.index.last_open == Some(id) {
-            self.index.last_open = None;
-        }
-        if self.project.is_none()
-            && let Some(next) = self.index.projects.first().map(|e| e.id)
-        {
-            self.open_project(next);
-        }
-        self.flush();
-    }
-
-    pub fn open_board(&mut self, b: BoardId) {
-        if self.project.as_ref().is_none_or(|p| p.meta(b).is_none()) {
-            return;
-        }
-        self.reset_view_state();
-        self.current = Some(b);
-        let Some(p) = &mut self.project else { return };
-        p.set_last_board(b);
-        // First visit of a board with content: frame it.
-        if let Some(board) = p.board(b, &*self.storage)
-            && board.camera == Camera::default()
-            && board.widget_count() > 0
-        {
-            self.actions.push(Action::FitView);
-        }
-    }
-
-    fn create_welcome_project(&mut self) {
-        self.create_project("Welcome");
-        let (Some(p), Some(root)) = (&mut self.project, self.current) else {
-            return;
+    /// After a rename/move, point everything we remember at the new path.
+    fn remap(&mut self, old: &str, new: &str) {
+        let map = |p: &str| -> Option<String> {
+            if p == old {
+                Some(new.to_owned())
+            } else {
+                p.strip_prefix(&format!("{old}/")).map(|rest| format!("{new}/{rest}"))
+            }
         };
-        let st = &*self.storage;
-        let ids = &mut self.ids;
-        let note = |ids: &mut IdGen, x, y, w, h, text: &str, c| {
-            let r = Rect::from_min_size(V2::new(x, y), V2::new(w, h));
-            Widget::new(
-                ids.widget(),
-                r,
-                WidgetKind::Note {
-                    text: text.into(),
-                    color: c,
-                },
-            )
+        let fix_view = |v: &mut View| {
+            let replacement = v.path().and_then(&map);
+            if let Some(n) = replacement {
+                match v {
+                    View::Board(p) | View::Note(p) | View::Image(p) | View::File(p) => *p = n,
+                    View::Empty => {}
+                }
+            }
         };
-        let text = |ids: &mut IdGen, x, y, w, h, s: &str, size| {
-            let r = Rect::from_min_size(V2::new(x, y), V2::new(w, h));
-            Widget::new(
-                ids.widget(),
-                r,
-                WidgetKind::Text {
-                    text: s.into(),
-                    font_size: size,
-                    color: palette::CHALK,
-                },
-            )
-        };
-
-        let w1 = text(
-            ids,
-            -520.0,
-            -330.0,
-            900.0,
-            70.0,
-            "Welcome to your workspace",
-            44.0,
-        );
-        let w2 = note(
-            ids,
-            -520.0,
-            -220.0,
-            300.0,
-            260.0,
-            "Getting around\nScroll to zoom, drag empty space to pan.\nDrag widgets to move them, pull the handles to resize.",
-            palette::NOTE_YELLOW,
-        );
-        let w3 = note(
-            ids,
-            -190.0,
-            -220.0,
-            300.0,
-            260.0,
-            "Adding things\nDouble-click empty space for a note, or right-click for more. Drop images onto the board.",
-            palette::NOTE_BLUE,
-        );
-        let w4 = text(
-            ids,
-            -520.0,
-            70.0,
-            640.0,
-            90.0,
-            "Double-click a note to edit it.\nDouble-click a board to step inside.",
-            22.0,
-        );
-        for w in [w1, w2, w3, w4] {
-            if let Some(b) = p.board(root, st) {
-                b.insert(w, st);
+        fix_view(&mut self.view);
+        self.back.iter_mut().for_each(fix_view);
+        self.forward.iter_mut().for_each(fix_view);
+        for t in &mut self.trail {
+            if let Some(n) = map(t) {
+                *t = n;
             }
         }
+        if let Some(note) = &mut self.note
+            && let Some(n) = map(&note.path)
+        {
+            note.path = n;
+        }
+        self.notes.clear();
+        self.textures.clear();
+    }
 
-        let r = Rect::from_min_size(V2::new(160.0, -220.0), V2::new(520.0, 380.0));
-        let Some((_, inner)) = p.add_board_widget(root, r, "Nested board", ids, st) else {
-            return;
-        };
-        let n1 = note(
-            ids,
-            0.0,
-            0.0,
-            320.0,
-            260.0,
-            "Inside a nested board\nPress Esc (or use the breadcrumb) to go back up.",
-            palette::NOTE_GREEN,
-        );
-        if let Some(b) = p.board(inner, st) {
-            b.insert(n1, st);
-        }
-        let r2 = Rect::from_min_size(V2::new(380.0, 0.0), V2::new(420.0, 300.0));
-        if let Some((_, deeper)) = p.add_board_widget(inner, r2, "Deeper", ids, st) {
-            let n2 = note(
-                ids,
-                0.0,
-                0.0,
-                300.0,
-                240.0,
-                "Boards nest as deep as you like.",
-                palette::NOTE_PINK,
-            );
-            if let Some(b) = p.board(deeper, st) {
-                b.insert(n2, st);
-            }
-        }
-        self.actions.push(Action::FitView);
+    // ---------------------------------------------------------------- vaults
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn open_vault(&mut self, path: &str) {
         self.flush();
+        let storage = crate::storage::NativeStorage::new(std::path::PathBuf::from(path));
+        self.storage = Box::new(storage);
+        self.vault = Vault::open(&*self.storage);
+        self.watch_vault();
+        self.vault_name = file_name(&path.replace('\\', "/")).to_owned();
+        self.config.vaults.retain(|v| v != path);
+        self.config.vaults.insert(0, path.to_owned());
+        self.config.last = Some(path.to_owned());
+        crate::save_config(&self.config);
+        self.back.clear();
+        self.forward.clear();
+        self.trail.clear();
+        self.notes.clear();
+        self.textures.clear();
+        self.view = View::Empty;
+        self.note = None;
+        self.reset_selection();
+        self.start();
     }
 
     // ---------------------------------------------------------------- widgets
 
     fn view_center(&self) -> V2 {
-        self.project
-            .as_ref()
-            .zip(self.current)
-            .and_then(|(p, b)| p.loaded_board(b))
+        self.current_board()
+            .and_then(|b| self.vault.loaded_board(b))
             .map_or(V2::ZERO, |b| b.camera.center)
     }
 
     fn zoom(&self) -> f64 {
-        self.project
-            .as_ref()
-            .zip(self.current)
-            .and_then(|(p, b)| p.loaded_board(b))
+        self.current_board()
+            .and_then(|b| self.vault.loaded_board(b))
             .map_or(1.0, |b| b.camera.zoom)
     }
 
+    /// Folder for new files: the one holding what's open (Obsidian's "same folder as current file").
+    pub fn current_dir(&self) -> String {
+        self.view.path().map(|p| parent(p).to_owned()).unwrap_or_default()
+    }
+
+    fn insert_widget(&mut self, rect: Rect, kind: WidgetKind) -> Option<WidgetId> {
+        let id = self.current_board()?;
+        let node = self.ids.canvas_id();
+        let w = Widget::new(self.ids.widget(), node, rect, kind);
+        let b = self.vault.board(id, &*self.storage, &mut self.ids)?;
+        let wid = b.insert(w);
+        self.selected = Some(wid);
+        self.selected_edge = None;
+        Some(wid)
+    }
+
     pub fn add_widget(&mut self, kind: NewWidget, at: Option<V2>) {
-        let at = at.unwrap_or_else(|| self.view_center());
-        let (Some(p), Some(cur)) = (&mut self.project, self.current) else {
+        if self.current_board().is_none() {
             return;
-        };
-        let st = &*self.storage;
-        let id = match kind {
-            NewWidget::Note => {
-                let r = Rect::from_center_size(at, V2::new(240.0, 220.0));
-                let w = Widget::new(
-                    self.ids.widget(),
-                    r,
-                    WidgetKind::Note {
-                        text: String::new(),
-                        color: palette::NOTE_YELLOW,
-                    },
-                );
-                p.board(cur, st).map(|b| b.insert(w, st))
+        }
+        let at = at.unwrap_or_else(|| self.view_center());
+        let dir = self.current_dir();
+        match kind {
+            NewWidget::Card => {
+                if let Some(id) = self.insert_widget(Rect::from_center_size(at, V2::new(260.0, 120.0)), WidgetKind::Card { text: String::new() }) {
+                    self.editing = Some(Editing { id, focus_pending: true });
+                }
             }
             NewWidget::Text => {
-                let r = Rect::from_center_size(at, V2::new(360.0, 60.0));
-                let kind = WidgetKind::Text {
-                    text: String::new(),
-                    font_size: 28.0,
-                    color: palette::CHALK,
-                };
-                let w = Widget::new(self.ids.widget(), r, kind);
-                p.board(cur, st).map(|b| b.insert(w, st))
+                let kind = WidgetKind::Label { text: String::new(), font_size: 28.0 };
+                if let Some(id) = self.insert_widget(Rect::from_center_size(at, V2::new(360.0, 60.0)), kind) {
+                    self.editing = Some(Editing { id, focus_pending: true });
+                }
+            }
+            NewWidget::Group => {
+                self.insert_widget(
+                    Rect::from_center_size(at, V2::new(640.0, 420.0)),
+                    WidgetKind::Group { label: "Group".into() },
+                );
+            }
+            NewWidget::Note => {
+                let path = self.vault.unique_path(&dir, "Untitled", "md", &*self.storage);
+                if let Err(e) = self.vault.create_file(&path, b"", &mut *self.storage) {
+                    return self.notify(format!("Could not create {path}: {e}"));
+                }
+                self.insert_widget(Rect::from_center_size(at, V2::new(400.0, 400.0)), WidgetKind::File { path: path.clone(), subpath: None });
+                let name = stem(&path).to_owned();
+                self.dialog = Some(Dialog::Rename { path, name });
             }
             NewWidget::Board => {
-                let n = p.meta(cur).map_or(0, |m| m.children.len()) + 1;
-                let r = Rect::from_center_size(at, V2::new(560.0, 380.0));
-                p.add_board_widget(cur, r, &format!("Board {n}"), &mut self.ids, st)
-                    .map(|(w, _)| w)
+                let path = self.vault.unique_path(&dir, "Untitled board", "canvas", &*self.storage);
+                let empty = board_core::canvas_file::serialize(&board_core::Board::new(BoardId(0), String::new()));
+                if let Err(e) = self.vault.create_file(&path, &empty, &mut *self.storage) {
+                    return self.notify(format!("Could not create {path}: {e}"));
+                }
+                self.insert_widget(Rect::from_center_size(at, V2::new(560.0, 380.0)), WidgetKind::Board { path: path.clone() });
+                let name = stem(&path).to_owned();
+                self.dialog = Some(Dialog::Rename { path, name });
             }
-        };
-        self.selected = id;
-        if let (Some(id), NewWidget::Note | NewWidget::Text) = (id, kind) {
-            self.editing = Some(Editing {
-                id,
-                focus_pending: true,
-            });
         }
     }
 
-    pub fn import_image(&mut self, name: &str, bytes: &[u8], at: Option<V2>) {
-        let Some((px_w, px_h)) = image_size(bytes) else {
+    /// Put an existing vault file on the board (dragged from the file tree).
+    pub fn add_file(&mut self, path: &str, at: Option<V2>) {
+        let at = at.unwrap_or_else(|| self.view_center());
+        let kind = match self.vault.kind(path) {
+            Some(FileKind::Canvas) => {
+                if self.view.path() == Some(path) {
+                    return self.notify("A board can't contain itself");
+                }
+                WidgetKind::Board { path: path.to_owned() }
+            }
+            Some(FileKind::Image) => {
+                let size = self.storage.read(path).and_then(|b| image_size(&b)).unwrap_or((400, 300));
+                let r = Rect::from_center_size(at, self.image_world_size(size));
+                self.insert_widget(r, WidgetKind::Image { path: path.to_owned() });
+                return;
+            }
+            Some(_) => WidgetKind::File { path: path.to_owned(), subpath: None },
+            None => return,
+        };
+        let size = match kind {
+            WidgetKind::Board { .. } => V2::new(560.0, 380.0),
+            _ if path.ends_with(".md") => V2::new(400.0, 400.0),
+            _ => V2::new(400.0, 120.0),
+        };
+        self.insert_widget(Rect::from_center_size(at, size), kind);
+    }
+
+    /// Natural size on screen, capped at half the canvas so a big photo doesn't cover everything.
+    fn image_world_size(&self, (px_w, px_h): (u32, u32)) -> V2 {
+        let longest = px_w.max(px_h).max(1) as f64;
+        let canvas_side = self.canvas_rect.width().min(self.canvas_rect.height()) as f64;
+        let cap = if canvas_side > 0.0 { (canvas_side * 0.5).min(640.0) } else { 480.0 };
+        let fit = longest.min(cap) / self.zoom().max(1e-6) / longest;
+        V2::new(px_w as f64 * fit, px_h as f64 * fit)
+    }
+
+    /// An image arrived (paste, drop, picker): save it to the attachments folder, then
+    /// show it on the board, or embed it in the note being edited.
+    pub fn import_image(&mut self, name: &str, bytes: &[u8], at: Option<V2>, ctx: &egui::Context) {
+        let Some(size) = image_size(bytes) else {
             self.notify(format!("{name}: not an image this app can read"));
             return;
         };
-        let at = at.unwrap_or_else(|| self.view_center());
-        let zoom = self.zoom();
-        let (Some(p), Some(cur)) = (&mut self.project, self.current) else {
+        let target_note = matches!(&self.note, Some(n) if n.editing);
+        if !target_note && self.current_board().is_none() {
+            self.notify("Open a board, or a note in edit mode (Ctrl+E), to add images");
             return;
+        }
+        let path = match self.vault.add_attachment(name, bytes, &mut *self.storage) {
+            Ok(p) => p,
+            Err(e) => return self.notify(format!("Could not store {name}: {e}")),
         };
-        let asset = match p.put_asset(bytes, &mut self.ids, &mut *self.storage) {
-            Ok(a) => a,
-            Err(e) => {
-                self.notify(format!("Could not store {name}: {e}"));
-                return;
+        if target_note {
+            let link = self.vault.link_text(&path);
+            if let Some(n) = self.note.as_mut() {
+                n.insert_at_cursor(ctx, &format!("![[{link}]]"));
             }
-        };
-        // Natural size on screen, capped at half the canvas so a big photo doesn't cover everything.
-        let longest = px_w.max(px_h) as f64;
-        let canvas_side = self.canvas_rect.width().min(self.canvas_rect.height()) as f64;
-        let cap = if canvas_side > 0.0 {
-            (canvas_side * 0.5).min(640.0)
         } else {
-            480.0
-        };
-        let fit = longest.min(cap) / zoom.max(1e-6) / longest;
-        let size = V2::new(px_w as f64 * fit, px_h as f64 * fit);
-        let w = Widget::new(
-            self.ids.widget(),
-            Rect::from_center_size(at, size),
-            WidgetKind::Image { asset, px_w, px_h },
-        );
-        let st = &*self.storage;
-        self.selected = p.board(cur, st).map(|b| b.insert(w, st));
+            let at = at.unwrap_or_else(|| self.view_center());
+            let r = Rect::from_center_size(at, self.image_world_size(size));
+            self.insert_widget(r, WidgetKind::Image { path });
+        }
+    }
+
+    /// Obsidian's name for pasted images.
+    pub fn pasted_image_name() -> String {
+        format!("Pasted image {}.png", chrono::Local::now().format("%Y%m%d%H%M%S"))
     }
 
     pub fn pick_image(&mut self, ctx: &egui::Context, at: Option<V2>) {
-        const EXT: &[&str] = crate::media::IMAGE_EXTENSIONS;
+        const EXT: &[&str] = board_core::canvas_file::IMAGE_EXTENSIONS;
         #[cfg(not(target_arch = "wasm32"))]
-        {
-            let _ = ctx;
-            if let Some(path) = rfd::FileDialog::new().add_filter("Images", EXT).pick_file() {
-                match std::fs::read(&path) {
-                    Ok(bytes) => {
-                        let name = path
-                            .file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_default();
-                        self.import_image(&name, &bytes, at);
-                    }
-                    Err(e) => self.notify(format!("Could not read {}: {e}", path.display())),
+        if let Some(path) = rfd::FileDialog::new().add_filter("Images", EXT).pick_file() {
+            match std::fs::read(&path) {
+                Ok(bytes) => {
+                    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    self.import_image(&name, &bytes, at, ctx);
                 }
+                Err(e) => self.notify(format!("Could not read {}: {e}", path.display())),
             }
         }
         #[cfg(target_arch = "wasm32")]
@@ -482,18 +714,9 @@ impl WorkspaceApp {
             let ctx = ctx.clone();
             let at = at.and_then(|w| self.world_to_screen(w));
             wasm_bindgen_futures::spawn_local(async move {
-                if let Some(file) = rfd::AsyncFileDialog::new()
-                    .add_filter("Images", EXT)
-                    .pick_file()
-                    .await
-                {
+                if let Some(file) = rfd::AsyncFileDialog::new().add_filter("Images", EXT).pick_file().await {
                     let bytes = file.read().await;
-                    queue.lock().unwrap().push(PendingImport {
-                        name: file.file_name(),
-                        bytes,
-                        at,
-                        paste: false,
-                    });
+                    queue.lock().unwrap().push(PendingImport { name: file.file_name(), bytes, at, paste: false });
                     ctx.request_repaint();
                 }
             });
@@ -501,10 +724,10 @@ impl WorkspaceApp {
     }
 
     pub fn delete_widget(&mut self, id: WidgetId) {
-        let (Some(p), Some(cur)) = (&mut self.project, self.current) else {
-            return;
-        };
-        p.delete_widget(cur, id, &mut *self.storage);
+        let Some(b) = self.current_board() else { return };
+        if let Some(board) = self.vault.board(b, &*self.storage, &mut self.ids) {
+            board.remove(id);
+        }
         if self.selected == Some(id) {
             self.selected = None;
         }
@@ -513,64 +736,117 @@ impl WorkspaceApp {
         }
     }
 
+    pub fn add_edge(&mut self, from: WidgetId, from_side: board_core::Side, to: WidgetId, to_side: board_core::Side) {
+        let Some(b) = self.current_board() else { return };
+        let id = self.ids.canvas_id();
+        if let Some(board) = self.vault.board(b, &*self.storage, &mut self.ids) {
+            board.add_edge(Edge {
+                id: id.clone(),
+                from,
+                to,
+                from_side: Some(from_side),
+                to_side: Some(to_side),
+                from_arrow: false,
+                to_arrow: true,
+                label: None,
+                color: None,
+                raw: Default::default(),
+            });
+            self.selected = None;
+            self.selected_edge = Some(id);
+        }
+    }
+
     pub fn fit_view(&mut self) {
         let canvas = self.canvas_rect;
-        let (Some(p), Some(cur)) = (&mut self.project, self.current) else {
-            return;
-        };
-        let Some(b) = p.board(cur, &*self.storage) else {
-            return;
-        };
+        let Some(id) = self.current_board() else { return };
+        let Some(b) = self.vault.board(id, &*self.storage, &mut self.ids) else { return };
         let Some(bounds) = b.content_bounds() else {
             b.camera = Camera::default();
             return;
         };
-        let (w, h) = if canvas.is_positive() {
-            (canvas.width() as f64, canvas.height() as f64)
-        } else {
-            (1200.0, 800.0)
-        };
-        let zoom = (w / (bounds.width() * 1.15))
-            .min(h / (bounds.height() * 1.15))
-            .clamp(MIN_ZOOM, 2.0);
-        b.camera = Camera {
-            center: bounds.center(),
-            zoom,
-        };
+        let (w, h) = if canvas.is_positive() { (canvas.width() as f64, canvas.height() as f64) } else { (1200.0, 800.0) };
+        let zoom = (w / (bounds.width() * 1.12)).min(h / (bounds.height() * 1.12)).clamp(MIN_ZOOM, 2.0);
+        b.camera = Camera { center: bounds.center(), zoom };
     }
 
-    /// Stress test: scatter `n` widgets around the view.
-    pub fn generate(&mut self, n: usize) {
-        let center = self.view_center();
-        let (Some(p), Some(cur)) = (&mut self.project, self.current) else {
-            return;
-        };
-        let st = &*self.storage;
-        let Some(b) = p.board(cur, st) else { return };
-        let side = (n as f64).sqrt() * 330.0;
-        let ids = &mut self.ids;
-        for i in 0..n {
-            let pos = center + V2::new((ids.next_f64() - 0.5) * side, (ids.next_f64() - 0.5) * side);
-            let size = V2::new(160.0 + ids.next_f64() * 160.0, 140.0 + ids.next_f64() * 140.0);
-            let kind = if ids.next_f64() < 0.8 {
-                let color = palette::NOTE_COLORS[(ids.next_u64() % 6) as usize];
-                WidgetKind::Note {
-                    text: format!("Note #{i}\nGenerated for a load test."),
-                    color,
+    // ---------------------------------------------------------------- files
+
+    fn new_note(&mut self, dir: &str) {
+        let path = self.vault.unique_path(dir, "Untitled", "md", &*self.storage);
+        match self.vault.create_file(&path, b"", &mut *self.storage) {
+            Ok(()) => {
+                self.open(&path, true);
+                if let Some(n) = self.note.as_mut() {
+                    n.editing = true;
                 }
-            } else {
-                WidgetKind::Text {
-                    text: format!("Label {i}"),
-                    font_size: 32.0,
-                    color: palette::CHALK,
-                }
-            };
-            b.insert(
-                Widget::new(ids.widget(), Rect::from_center_size(pos, size), kind),
-                st,
-            );
+                self.dialog = Some(Dialog::Rename { name: stem(&path).to_owned(), path });
+            }
+            Err(e) => self.notify(format!("Could not create {path}: {e}")),
         }
-        self.notify(format!("Added {n} widgets"));
+    }
+
+    fn new_board(&mut self, dir: &str) {
+        let path = self.vault.unique_path(dir, "Untitled board", "canvas", &*self.storage);
+        let empty = board_core::canvas_file::serialize(&board_core::Board::new(BoardId(0), String::new()));
+        match self.vault.create_file(&path, &empty, &mut *self.storage) {
+            Ok(()) => {
+                self.open(&path, true);
+                self.dialog = Some(Dialog::Rename { name: stem(&path).to_owned(), path });
+            }
+            Err(e) => self.notify(format!("Could not create {path}: {e}")),
+        }
+    }
+
+    pub fn rename(&mut self, path: &str, new_name: &str) {
+        let new_name = new_name.trim();
+        if new_name.is_empty() || new_name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|']) {
+            return self.notify("Names can't be empty or contain / \\ : * ? \" < > |");
+        }
+        let is_folder = self.vault.is_folder(path);
+        let ext = if is_folder { String::new() } else { board_core::storage::extension(path) };
+        let file = if ext.is_empty() || new_name.to_lowercase().ends_with(&format!(".{ext}")) {
+            new_name.to_owned()
+        } else {
+            format!("{new_name}.{}", path.rsplit_once('.').map_or("", |(_, e)| e))
+        };
+        let new_path = join(parent(path), &file);
+        if new_path == path {
+            return;
+        }
+        self.flush();
+        match self.vault.rename(path, &new_path, &mut *self.storage, &mut self.ids) {
+            Ok(()) => {
+                self.remap(path, &new_path);
+                if let Some(n) = self.note.as_mut() {
+                    // Links in the open note may have been rewritten on disk.
+                    if let Some(t) = self.vault.read_text(&n.path, &*self.storage) {
+                        n.text = t;
+                    }
+                    n.backlinks = self.vault.backlinks(&n.path.clone(), &*self.storage);
+                }
+            }
+            Err(e) => self.notify(format!("Rename failed: {e}")),
+        }
+    }
+
+    pub fn trash(&mut self, path: &str) {
+        self.flush();
+        match self.vault.trash(path, &mut *self.storage) {
+            Ok(()) => {
+                let gone = |v: &View| v.path().is_some_and(|p| p == path || p.starts_with(&format!("{path}/")));
+                self.back.retain(|v| !gone(v));
+                self.forward.retain(|v| !gone(v));
+                if gone(&self.view) {
+                    self.view = View::Empty;
+                    self.note = None;
+                    self.trail.clear();
+                    self.go_back();
+                }
+                self.notify(format!("Moved {} to .trash", file_name(path)));
+            }
+            Err(e) => self.notify(format!("Could not delete {path}: {e}")),
+        }
     }
 
     // ---------------------------------------------------------------- frame
@@ -578,72 +854,95 @@ impl WorkspaceApp {
     fn apply_actions(&mut self, ctx: &egui::Context) {
         for action in std::mem::take(&mut self.actions) {
             match action {
-                Action::NewProject => {
-                    let n = self.index.projects.len() + 1;
-                    self.create_project(&format!("Project {n}"));
-                }
-                Action::OpenProject(id) => self.open_project(id),
-                Action::OpenBoard(b) => self.open_board(b),
-                Action::GoUp => {
-                    let parent = self
-                        .project
-                        .as_ref()
-                        .zip(self.current)
-                        .and_then(|(p, b)| p.meta(b))
-                        .and_then(|m| m.parent);
-                    if let Some(link) = parent {
-                        self.open_board(link.board);
-                        self.selected = Some(link.widget);
-                    }
-                }
+                Action::Open(p) => self.open(&p, true),
+                Action::Enter(p) => self.enter_board(&p),
+                Action::Back => self.go_back(),
+                Action::Forward => self.go_forward(),
+                Action::GoUp => self.go_up(),
+                Action::FollowLink { target, from } => self.follow_link(&target, &from),
                 Action::Add(kind, at) => self.add_widget(kind, at),
+                Action::AddFile { path, at } => self.add_file(&path, at),
                 Action::PickImage(at) => self.pick_image(ctx, at),
                 Action::Delete(id) => self.delete_widget(id),
-                Action::DeleteBoard(b) => {
-                    let Some(p) = &mut self.project else { continue };
-                    let path = p.path(self.current.unwrap_or(p.root()));
-                    let parent = p.meta(b).and_then(|m| m.parent).map(|l| l.board);
-                    if p.delete_board(b, &mut *self.storage) && path.contains(&b) {
-                        // We were inside the deleted board: step out to its parent.
-                        if let Some(parent) = parent {
-                            self.open_board(parent);
-                        }
-                    }
-                }
-                Action::Edit(id) => {
-                    self.editing = Some(Editing {
-                        id,
-                        focus_pending: true,
-                    })
-                }
-                Action::BringToFront(id) => {
-                    if let (Some(p), Some(cur)) = (&mut self.project, self.current)
-                        && let Some(b) = p.board(cur, &*self.storage)
+                Action::DeleteEdge(id) => {
+                    if let Some(b) = self.current_board()
+                        && let Some(board) = self.vault.board(b, &*self.storage, &mut self.ids)
                     {
-                        b.bring_to_front(id);
+                        board.remove_edge(&id);
+                    }
+                    self.selected_edge = None;
+                }
+                Action::Edit(id) => self.editing = Some(Editing { id, focus_pending: true }),
+                Action::BringToFront(id) => {
+                    if let Some(b) = self.current_board()
+                        && let Some(board) = self.vault.board(b, &*self.storage, &mut self.ids)
+                    {
+                        board.bring_to_front(id);
                     }
                 }
                 Action::FitView => self.fit_view(),
-                Action::Generate(n) => self.generate(n),
+                Action::ToggleEdit => {
+                    if let Some(n) = self.note.as_mut() {
+                        n.editing = !n.editing;
+                        n.focus_editor = n.editing;
+                    }
+                    self.save_note(true);
+                }
+                Action::NewNote(dir) => self.new_note(&dir),
+                Action::NewBoard(dir) => self.new_board(&dir),
                 Action::Dialog(d) => self.dialog = Some(d),
+                Action::QuickSwitcher => self.switcher = Some(Switcher { query: String::new(), selected: 0 }),
+                Action::OpenVaultPicker => {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if let Some(dir) = rfd::FileDialog::new().set_title("Open folder as vault").pick_folder() {
+                        self.open_vault(&dir.display().to_string());
+                    }
+                }
+                Action::OpenVault(_p) => {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    self.open_vault(&_p);
+                }
+                Action::Bookmark { path, on } => {
+                    if on {
+                        let folder = self.vault.is_folder(&path);
+                        let now_ms = web_time::SystemTime::now()
+                            .duration_since(web_time::UNIX_EPOCH)
+                            .map_or(0, |d| d.as_millis() as u64);
+                        self.vault.bookmarks.add(&path, folder, now_ms);
+                    } else {
+                        self.vault.bookmarks.remove(&path);
+                    }
+                    if let Err(e) = self.vault.bookmarks.save(&mut *self.storage) {
+                        self.notify(format!("Couldn't save bookmarks: {e}"));
+                    }
+                }
+                Action::ShowFolder(dir) => {
+                    let mut at = String::new();
+                    for part in dir.split('/') {
+                        at = if at.is_empty() { part.to_owned() } else { format!("{at}/{part}") };
+                        self.vault.set_folder_open(&at, true);
+                    }
+                }
+                Action::Reveal(_p) => {
+                    #[cfg(windows)]
+                    {
+                        let full = std::path::PathBuf::from(self.storage.location()).join(&_p);
+                        let _ = std::process::Command::new("explorer").arg("/select,").arg(&full).spawn();
+                    }
+                }
             }
         }
     }
 
-    /// Pasted and dropped content: images, copied image files, and text (which becomes a note).
+    /// Pasted and dropped content: images, copied image files, and text (which becomes a card).
     fn handle_media(&mut self, ctx: &egui::Context) {
-        let (dropped, events, hover) = ctx.input(|i| {
-            (
-                i.raw.dropped_files.clone(),
-                i.events.clone(),
-                i.pointer.hover_pos(),
-            )
-        });
+        let (dropped, events, hover) = ctx.input(|i| (i.raw.dropped_files.clone(), i.events.clone(), i.pointer.hover_pos()));
         let pointer = hover.filter(|p| self.canvas_rect.contains(*p));
         let typing = ctx.egui_wants_keyboard_input();
+        let on_board = self.current_board().is_some();
 
-        // Drag-and-drop. The OS sends no mouse moves during a file drag, so ask it
-        // (desktop) or the browser's drop event (web) where the files were released.
+        // Drag-and-drop from the OS. No mouse moves arrive during a file drag, so ask the
+        // OS (desktop) or the browser's drop event (web) where the files were released.
         if !dropped.is_empty() {
             #[cfg(not(target_arch = "wasm32"))]
             let drop_pos = crate::media::os_cursor_pos(ctx).or(pointer);
@@ -653,16 +952,12 @@ impl WorkspaceApp {
 
             for (i, file) in dropped.into_iter().enumerate() {
                 let at = drop_pos.map(|p| p + egui::vec2(i as f32 * 24.0, i as f32 * 24.0));
-                let name = file
-                    .path()
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
+                let name = file.path().file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 #[cfg(not(target_arch = "wasm32"))]
                 match file.bytes() {
                     Ok(bytes) => {
                         let at = at.and_then(|p| self.screen_to_world(p));
-                        self.import_image(&name, &bytes, at);
+                        self.import_image(&name, &bytes, at, ctx);
                     }
                     Err(e) => self.notify(format!("Could not read {name}: {e}")),
                 }
@@ -673,12 +968,7 @@ impl WorkspaceApp {
                     wasm_bindgen_futures::spawn_local(async move {
                         match file.bytes_async().await {
                             Ok(bytes) => {
-                                queue.lock().unwrap().push(PendingImport {
-                                    name,
-                                    bytes,
-                                    at,
-                                    paste: false,
-                                });
+                                queue.lock().unwrap().push(PendingImport { name, bytes, at, paste: false });
                                 ctx.request_repaint();
                             }
                             Err(e) => log::warn!("could not read {name}: {e}"),
@@ -688,20 +978,18 @@ impl WorkspaceApp {
             }
         }
 
-        // Ctrl+V. Images go on the board even while typing (a text field can't hold them);
-        // text only becomes a note when no text field has focus.
+        // Ctrl+V. Images go in even while typing (a text field can't hold them);
+        // text only becomes a card when no text field has focus.
         let paste_at = pointer.and_then(|p| self.screen_to_world(p));
         #[cfg(windows)]
-        let pasted = events
-            .iter()
-            .any(|e| matches!(e, egui::Event::Paste(_) | egui::Event::PasteImage(_)));
+        let pasted = events.iter().any(|e| matches!(e, egui::Event::Paste(_) | egui::Event::PasteImage(_)));
         for event in events {
             match event {
                 egui::Event::PasteImage(img) => match crate::media::encode_png(&img) {
-                    Some(png) => self.import_image("Pasted image", &png, paste_at),
+                    Some(png) => self.import_image(&Self::pasted_image_name(), &png, paste_at, ctx),
                     None => self.notify("Could not read the pasted image"),
                 },
-                egui::Event::Paste(text) if !typing => self.paste_text(&text, paste_at),
+                egui::Event::Paste(text) if !typing && on_board => self.paste_text(&text, paste_at, ctx),
                 _ => {}
             }
         }
@@ -710,16 +998,13 @@ impl WorkspaceApp {
         #[cfg(windows)]
         if self.paste_watch.pressed(ctx) && !pasted {
             for path in crate::media::clipboard_files() {
-                let name = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                if !crate::media::is_image_name(&name) {
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                if !board_core::canvas_file::is_image_path(&name) {
                     self.notify(format!("{name} isn't an image"));
                     continue;
                 }
                 match std::fs::read(&path) {
-                    Ok(bytes) => self.import_image(&name, &bytes, paste_at),
+                    Ok(bytes) => self.import_image(&name, &bytes, paste_at, ctx),
                     Err(e) => self.notify(format!("Could not read {name}: {e}")),
                 }
             }
@@ -733,95 +1018,112 @@ impl WorkspaceApp {
                 None if p.paste => paste_at,
                 None => None,
             };
-            self.import_image(&p.name, &p.bytes, at);
+            let name = if p.paste { Self::pasted_image_name() } else { p.name };
+            self.import_image(&name, &p.bytes, at, ctx);
         }
     }
 
-    /// Pasted text: a path to an image file is imported, anything else becomes a note.
-    fn paste_text(&mut self, text: &str, at: Option<V2>) {
+    /// Pasted text on a board: a path to an image file imports it, anything else becomes a card.
+    fn paste_text(&mut self, text: &str, at: Option<V2>, ctx: &egui::Context) {
         let trimmed = text.trim().trim_matches('"');
         if trimmed.is_empty() {
             return;
         }
         #[cfg(not(target_arch = "wasm32"))]
-        if crate::media::is_image_name(trimmed) && !trimmed.contains('\n') {
+        if board_core::canvas_file::is_image_path(trimmed) && !trimmed.contains('\n') {
             let path = std::path::Path::new(trimmed);
             if path.is_file() {
                 match std::fs::read(path) {
                     Ok(bytes) => {
-                        let name = path
-                            .file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_default();
-                        self.import_image(&name, &bytes, at);
+                        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                        self.import_image(&name, &bytes, at, ctx);
                     }
                     Err(e) => self.notify(format!("Could not read {trimmed}: {e}")),
                 }
                 return;
             }
         }
-        self.add_note_with_text(text.trim(), at);
-    }
-
-    /// A note sized roughly to its text.
-    pub fn add_note_with_text(&mut self, text: &str, at: Option<V2>) {
+        let _ = ctx;
         let at = at.unwrap_or_else(|| self.view_center());
-        let (Some(p), Some(cur)) = (&mut self.project, self.current) else {
-            return;
-        };
-        // ~32 characters per line at the default width.
-        let lines: usize = text
-            .lines()
-            .map(|l| l.chars().count() / 32 + 1)
-            .sum::<usize>()
-            .max(1);
-        let size = V2::new(280.0, (60.0 + lines as f64 * 22.0).clamp(140.0, 900.0));
-        let kind = WidgetKind::Note {
-            text: text.to_owned(),
-            color: palette::NOTE_YELLOW,
-        };
-        let w = Widget::new(self.ids.widget(), Rect::from_center_size(at, size), kind);
-        let st = &*self.storage;
-        self.selected = p.board(cur, st).map(|b| b.insert(w, st));
+        // ~34 characters per line at the default width.
+        let lines: usize = text.lines().map(|l| l.chars().count() / 34 + 1).sum::<usize>().max(1);
+        let size = V2::new(300.0, (40.0 + lines as f64 * 24.0).clamp(80.0, 900.0));
+        self.insert_widget(Rect::from_center_size(at, size), WidgetKind::Card { text: text.trim().to_owned() });
     }
 
     pub fn screen_to_world(&self, p: egui::Pos2) -> Option<V2> {
-        let b = self.project.as_ref()?.loaded_board(self.current?)?;
+        let b = self.vault.loaded_board(self.current_board()?)?;
         Some(crate::render::Xform::for_camera(&b.camera, self.canvas_rect).to_world(p))
     }
 
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     pub fn world_to_screen(&self, w: V2) -> Option<egui::Pos2> {
-        let b = self.project.as_ref()?.loaded_board(self.current?)?;
+        let b = self.vault.loaded_board(self.current_board()?)?;
         Some(crate::render::Xform::for_camera(&b.camera, self.canvas_rect).to_screen(w))
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
-        if ctx.egui_wants_keyboard_input() {
+        use egui::{Key, KeyboardShortcut, Modifiers};
+        let (open, edit, save, back, fwd) = ctx.input_mut(|i| {
+            (
+                i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::O))
+                    || i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::P)),
+                i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::E)),
+                i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::S)),
+                i.consume_shortcut(&KeyboardShortcut::new(Modifiers::ALT, Key::ArrowLeft)) || i.pointer.button_pressed(egui::PointerButton::Extra1),
+                i.consume_shortcut(&KeyboardShortcut::new(Modifiers::ALT, Key::ArrowRight)) || i.pointer.button_pressed(egui::PointerButton::Extra2),
+            )
+        });
+        if open {
+            self.actions.push(Action::QuickSwitcher);
+        }
+        if edit && self.note.is_some() {
+            self.actions.push(Action::ToggleEdit);
+        }
+        if save {
+            self.flush();
+        }
+        if back {
+            self.actions.push(Action::Back);
+        }
+        if fwd {
+            self.actions.push(Action::Forward);
+        }
+        if ctx.egui_wants_keyboard_input() || self.dialog.is_some() || self.switcher.is_some() {
             return;
         }
-        use egui::Key;
-        let (del, esc, enter, f, n, t, b) = ctx.input(|i| {
+        let esc = ctx.input(|i| i.key_pressed(Key::Escape));
+        if self.note.is_some() {
+            if esc {
+                self.actions.push(Action::GoUp);
+            }
+            return;
+        }
+        let (del, enter, f, n, t, g) = ctx.input(|i| {
             (
                 i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace),
-                i.key_pressed(Key::Escape),
                 i.key_pressed(Key::Enter),
                 i.key_pressed(Key::F),
                 i.key_pressed(Key::N),
                 i.key_pressed(Key::T),
-                i.key_pressed(Key::B),
+                i.key_pressed(Key::G),
             )
         });
-        let hover = ctx
+        let at = ctx
             .input(|i| i.pointer.hover_pos())
-            .filter(|p| self.canvas_rect.contains(*p));
-        let at = hover.and_then(|p| self.screen_to_world(p));
-        if del && let Some(id) = self.selected {
-            self.actions.push(Action::Delete(id));
+            .filter(|p| self.canvas_rect.contains(*p))
+            .and_then(|p| self.screen_to_world(p));
+        if del {
+            if let Some(id) = self.selected {
+                self.actions.push(Action::Delete(id));
+            } else if let Some(e) = self.selected_edge.clone() {
+                self.actions.push(Action::DeleteEdge(e));
+            }
         }
         if esc {
-            if self.selected.is_some() {
+            if self.selected.is_some() || self.selected_edge.is_some() {
                 self.selected = None;
+                self.selected_edge = None;
             } else {
                 self.actions.push(Action::GoUp);
             }
@@ -829,56 +1131,126 @@ impl WorkspaceApp {
         if enter && let Some(id) = self.selected {
             self.actions.push(self.open_or_edit(id));
         }
-        if f {
-            self.actions.push(Action::FitView);
-        }
-        if n {
-            self.actions.push(Action::Add(NewWidget::Note, at));
-        }
-        if t {
-            self.actions.push(Action::Add(NewWidget::Text, at));
-        }
-        if b {
-            self.actions.push(Action::Add(NewWidget::Board, at));
+        if self.current_board().is_some() {
+            if f {
+                self.actions.push(Action::FitView);
+            }
+            if n {
+                self.actions.push(Action::Add(NewWidget::Card, at));
+            }
+            if t {
+                self.actions.push(Action::Add(NewWidget::Text, at));
+            }
+            if g {
+                self.actions.push(Action::Add(NewWidget::Group, at));
+            }
         }
     }
 
     /// What double-click / Enter does on a widget.
     pub fn open_or_edit(&self, id: WidgetId) -> Action {
         let kind = self
-            .project
-            .as_ref()
-            .zip(self.current)
-            .and_then(|(p, b)| p.loaded_board(b))
+            .current_board()
+            .and_then(|b| self.vault.loaded_board(b))
             .and_then(|b| b.widget(id))
             .map(|w| w.kind.clone());
         match kind {
-            Some(WidgetKind::Board { board }) => Action::OpenBoard(board),
-            Some(WidgetKind::Note { .. } | WidgetKind::Text { .. }) => Action::Edit(id),
+            Some(WidgetKind::Board { path }) => Action::Enter(path),
+            Some(WidgetKind::File { path, subpath }) => match subpath {
+                Some(s) => Action::FollowLink { target: format!("{path}{s}"), from: String::new() },
+                None => Action::Open(path),
+            },
+            Some(WidgetKind::Image { path }) => Action::Open(path),
+            Some(WidgetKind::Card { .. } | WidgetKind::Label { .. }) => Action::Edit(id),
             _ => Action::BringToFront(id),
+        }
+    }
+
+    /// Notice edits made by other programs (git, editors, Obsidian, Unity).
+    /// In the browser only this app writes the vault, so there's nothing to watch.
+    #[cfg(target_arch = "wasm32")]
+    fn watch_disk(&mut self, _ctx: &egui::Context) {}
+
+    /// Notice edits made by other programs (git, editors, Obsidian, Unity): the OS
+    /// file watcher reports them as they happen; without one, poll every 2 s.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn watch_disk(&mut self, ctx: &egui::Context) {
+        if let Some(w) = &self.watcher {
+            let changes = w.take();
+            if changes.structure || !changes.paths.is_empty() {
+                self.sync_from_disk(changes.structure, Some(&changes.paths));
+            }
+            return;
+        }
+        ctx.request_repaint_after(WATCH_EVERY);
+        let focused = ctx.input(|i| i.viewport().focused).unwrap_or(true);
+        if focused && self.last_watch.elapsed() >= WATCH_EVERY {
+            self.last_watch = Instant::now();
+            self.sync_from_disk(true, None);
+        }
+    }
+
+    /// Bring the app in line with the disk. `changed`: the paths the watcher reported,
+    /// or `None` to check everything (polling).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn sync_from_disk(&mut self, structure: bool, changed: Option<&std::collections::BTreeSet<String>>) {
+        if structure {
+            self.vault.rescan(&*self.storage);
+        }
+        // Only stats the boards that are loaded; ones we saved ourselves match and are skipped.
+        let reloaded = self.vault.reload_changed(&*self.storage);
+        if let View::Board(p) = &self.view
+            && reloaded.contains(p)
+        {
+            let p = p.clone();
+            self.reset_selection();
+            let id = self.vault.board_id(&p);
+            self.vault.board(id, &*self.storage, &mut self.ids);
+            self.notify(format!("{} changed on disk; reloaded", file_name(&p)));
+        }
+        match changed {
+            Some(paths) => {
+                for p in paths {
+                    self.notes.forget(p);
+                    self.textures.forget(p);
+                }
+            }
+            None => self.notes.refresh(&*self.storage),
+        }
+        // Obsidian (or git) may have changed the bookmarks.
+        if changed.is_none_or(|c| c.contains(board_core::bookmarks::BOOKMARKS_FILE)) {
+            self.vault.bookmarks.reload_if_changed(&*self.storage);
+        }
+        if let Some(n) = self.note.as_mut()
+            && !n.dirty
+            && changed.is_none_or(|c| c.contains(&n.path))
+        {
+            let m = self.storage.modified(&n.path);
+            if m != n.disk_mtime {
+                if let Some(t) = self.vault.read_text(&n.path, &*self.storage) {
+                    n.text = t;
+                }
+                n.disk_mtime = m;
+            }
         }
     }
 
     fn housekeeping(&mut self, ctx: &egui::Context) {
         let frame = self.frame;
-        if let (Some(p), Some(cur)) = (&mut self.project, self.current) {
-            let evicted = p.evict(
-                frame,
-                CHUNK_IDLE_FRAMES,
-                BOARD_IDLE_FRAMES,
-                cur,
-                &mut *self.storage,
-            );
-            let dirty = p.is_dirty();
-            if let Err(e) = evicted {
-                self.notify(format!("Save failed: {e}"));
-            }
-            if dirty {
-                if self.last_save.elapsed() >= SAVE_EVERY {
-                    self.flush();
-                } else {
-                    ctx.request_repaint_after(SAVE_EVERY);
-                }
+        self.save_note(false);
+        if self.note.as_ref().is_some_and(|n| n.dirty) {
+            ctx.request_repaint_after(crate::notes::NOTE_SAVE_DELAY);
+        }
+        let mut keep: Vec<BoardId> = self.trail.iter().filter_map(|p| self.vault.known_board_id(p)).collect();
+        keep.extend(self.current_board());
+        if let Err(e) = self.vault.unload_idle(frame.saturating_sub(BOARD_IDLE_FRAMES), &keep, &mut *self.storage) {
+            self.notify(format!("Save failed: {e}"));
+        }
+        if self.vault.is_dirty() {
+            if self.last_save.elapsed() >= SAVE_EVERY {
+                self.flush();
+            } else {
+                ctx.request_repaint_after(SAVE_EVERY);
             }
         }
         self.textures.evict(frame, TEXTURE_IDLE_FRAMES);
@@ -898,12 +1270,13 @@ impl eframe::App for WorkspaceApp {
         self.textures.begin_frame();
         let ctx = ui.ctx().clone();
 
+        self.watch_disk(&ctx);
         self.handle_media(&ctx);
         self.shortcuts(&ctx);
 
         egui::Panel::left("explorer")
             .resizable(true)
-            .default_size(250.0)
+            .default_size(260.0)
             .show(ui, |ui| self.explorer(ui));
         egui::Panel::right("inspector")
             .resizable(true)
@@ -911,11 +1284,26 @@ impl eframe::App for WorkspaceApp {
             .show(ui, |ui| self.inspector(ui));
         egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
         egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
-        egui::CentralPanel::default()
-            .frame(egui::Frame::NONE)
-            .show(ui, |ui| self.canvas(ui));
+        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| match self.view.clone() {
+            View::Board(_) => self.canvas(ui),
+            View::Note(_) => self.note_view(ui),
+            View::Image(p) => self.image_view(ui, &p),
+            View::File(p) => {
+                self.canvas_rect = ui.max_rect();
+                ui.centered_and_justified(|ui| {
+                    ui.label(egui::RichText::new(format!("{p}\n\nThis file type can't be shown here.")).weak());
+                });
+            }
+            View::Empty => {
+                self.canvas_rect = ui.max_rect();
+                ui.centered_and_justified(|ui| {
+                    ui.label(egui::RichText::new("Open a note or board from the sidebar (Ctrl+O to search)").weak());
+                });
+            }
+        });
 
         self.dialogs(&ctx);
+        self.quick_switcher(&ctx);
         self.apply_actions(&ctx);
         self.housekeeping(&ctx);
     }

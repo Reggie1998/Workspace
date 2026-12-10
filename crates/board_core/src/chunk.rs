@@ -1,4 +1,4 @@
-//! Sharding: a board is cut into a grid of square cells ("chunks").
+//! Sharding: a board is cut into a grid of square cells ("chunks") in memory.
 //!
 //! A widget belongs to exactly one chunk: the cell containing its centre.
 //! Widgets can stick out of their cell, so every chunk also records the
@@ -48,11 +48,11 @@ impl ChunkCoord {
 }
 
 /// A flat coloured block used to draw a chunk without loading it.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PreviewRect(pub Rect, pub Rgba);
 
-/// What the board index knows about a chunk without loading it.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// Summary of a chunk: enough to cull it, and to draw it as a few blocks when far zoomed out.
+#[derive(Clone, Debug, PartialEq)]
 pub struct ChunkInfo {
     /// Union of the rects of all widgets in the chunk (may stick out of the cell).
     pub bounds: Rect,
@@ -61,8 +61,8 @@ pub struct ChunkInfo {
     pub preview: Vec<PreviewRect>,
 }
 
-/// The persisted contents of one chunk.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+/// The widgets of one chunk.
+#[derive(Clone, Debug, Default)]
 pub struct ChunkData {
     pub widgets: Vec<Widget>,
 }

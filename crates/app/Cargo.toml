@@ -5,13 +5,21 @@ edition = "2024"
 
 [dependencies]
 board_core = { path = "../board_core" }
-eframe = { version = "0.38.0", default-features = false, features = ["wgpu", "default_fonts", "clipboard", "accesskit", "x11", "wayland"] }
+eframe = { version = "0.38.0", default-features = false, features = ["wgpu", "default_fonts", "system_fonts", "clipboard", "accesskit", "x11", "wayland"] }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 log = "0.4.35"
+pulldown-cmark = { version = "0.13", default-features = false }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "wasmbind"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 rfd = "0.18"
 web-time = "1.1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# Hearing about files other programs change (git, editors, Obsidian), without polling.
+notify = "8"
+# Finding installed fonts by name (egui already uses it to find fallback fonts).
+fontique = { version = "0.13", default-features = false, features = ["system"] }
 env_logger = "0.11"
 # Reading copied files (Explorer "Copy") from the clipboard; egui only exposes text and images.
 arboard = "3.7"
