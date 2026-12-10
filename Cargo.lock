@@ -4029,16 +4029,20 @@ dependencies = [
 name = "workspace"
 version = "0.1.0"
 dependencies = [
+ "arboard",
  "base64",
  "board_core",
  "eframe",
  "env_logger",
  "image",
+ "js-sys",
  "log",
  "rfd",
+ "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
  "web-time",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

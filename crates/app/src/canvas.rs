@@ -60,6 +60,24 @@ impl WorkspaceApp {
         let stats = dc.stats;
         self.stats = stats;
 
+        // Files being dragged over the window: show where they'll go.
+        if ui.input(|i| !i.raw.hovered_files.is_empty()) {
+            painter.rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(40, 90, 160, 40));
+            painter.rect_stroke(
+                rect.shrink(6.0),
+                8.0,
+                egui::Stroke::new(2.0, render::ACCENT),
+                egui::StrokeKind::Inside,
+            );
+            painter.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                "Drop images to add them here",
+                FontId::proportional(18.0),
+                Color32::WHITE,
+            );
+        }
+
         self.text_editor(ui, rect, cur, &xf);
     }
 

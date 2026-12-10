@@ -36,7 +36,8 @@ The browser version saves to `localStorage`.
 | Resize | drag the white handles; images keep their aspect on corners (hold **Shift** to free it) |
 | New note | double-click empty space, or **N** |
 | New text / board | **T** / **B**, the toolbar, or right-click |
-| Image | toolbar **+ Image**, or drop image files onto the board |
+| Image | toolbar **+ Image**; drag image files onto the board (they land under the cursor); or **Ctrl+V** a screenshot, a copied image, or image files copied in Explorer (desktop) |
+| Paste text | **Ctrl+V** with no text field focused makes a note at the cursor (a pasted path to an image file imports the image) |
 | Edit text | double-click a note/text (or **Enter**); **Esc** to finish |
 | Enter a nested board | double-click it (or **Enter**), or click it in the sidebar tree |
 | Go up a level | **Esc** with nothing selected, or the breadcrumb |

@@ -11,11 +11,15 @@ const MAX_TEXTURE_SIDE: u32 = 2048;
 /// Decoding is the slow part, so spread it over frames.
 const DECODES_PER_FRAME: u32 = 2;
 
-/// An image picked or dropped, waiting to be placed on the board (web reads files asynchronously).
+/// An image picked, dropped or pasted, waiting to be placed on the board
+/// (the web reads files asynchronously, so imports are queued).
 pub struct PendingImport {
     pub name: String,
     pub bytes: Vec<u8>,
-    pub at: Option<board_core::V2>,
+    /// Where to put it, in screen points. `None`: at the pointer, else the view centre.
+    pub at: Option<eframe::egui::Pos2>,
+    /// Came from Ctrl+V (placed at the pointer rather than a drop point).
+    pub paste: bool,
 }
 
 pub fn image_size(bytes: &[u8]) -> Option<(u32, u32)> {

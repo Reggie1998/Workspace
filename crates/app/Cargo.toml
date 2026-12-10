@@ -13,8 +13,20 @@ web-time = "1.1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 env_logger = "0.11"
+# Reading copied files (Explorer "Copy") from the clipboard; egui only exposes text and images.
+arboard = "3.7"
+
+[target.'cfg(windows)'.dependencies]
+# Cursor position during OS file drags, and Ctrl+V detection for copied files.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 base64 = "0.23"
+js-sys = "0.3"
+wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
-web-sys = { version = "0.3", features = ["Window", "Document", "Element", "HtmlCanvasElement", "Storage"] }
+web-sys = { version = "0.3", features = [
+    "Window", "Document", "Element", "HtmlCanvasElement", "Storage",
+    "ClipboardEvent", "DataTransfer", "DataTransferItemList", "DataTransferItem",
+    "DragEvent", "MouseEvent", "File", "Blob", "AddEventListenerOptions",
+] }

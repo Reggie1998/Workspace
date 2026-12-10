@@ -4,6 +4,7 @@
 mod app;
 mod canvas;
 mod images;
+mod media;
 mod panels;
 mod render;
 mod storage;

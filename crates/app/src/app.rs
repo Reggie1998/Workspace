@@ -90,6 +90,10 @@ pub struct WorkspaceApp {
     pub context_at: Option<V2>,
     pub context_target: Option<WidgetId>,
     last_save: Instant,
+    #[cfg(windows)]
+    paste_watch: crate::media::PasteKeyWatch,
+    #[cfg(target_arch = "wasm32")]
+    web_hooks: crate::media::WebHooks,
 }
 
 impl WorkspaceApp {
@@ -101,6 +105,9 @@ impl WorkspaceApp {
             .unwrap_or(0x1234_5678);
 
         let index = WorkspaceIndex::load(&*storage);
+        let pending_imports: Arc<Mutex<Vec<PendingImport>>> = Arc::default();
+        #[cfg(target_arch = "wasm32")]
+        let web_hooks = crate::media::WebHooks::install(pending_imports.clone(), cc.egui_ctx.clone());
         let mut app = Self {
             storage,
             ids: IdGen::new(seed),
@@ -114,13 +121,17 @@ impl WorkspaceApp {
             frame: 0,
             stats: DrawStats::default(),
             canvas_rect: egui::Rect::NOTHING,
-            pending_imports: Arc::default(),
+            pending_imports,
             dialog: None,
             actions: Vec::new(),
             message: None,
             context_at: None,
             context_target: None,
             last_save: Instant::now(),
+            #[cfg(windows)]
+            paste_watch: Default::default(),
+            #[cfg(target_arch = "wasm32")]
+            web_hooks,
         };
 
         match app.index.last_open.or(app.index.projects.first().map(|p| p.id)) {
@@ -448,7 +459,7 @@ impl WorkspaceApp {
     }
 
     pub fn pick_image(&mut self, ctx: &egui::Context, at: Option<V2>) {
-        const EXT: &[&str] = &["png", "jpg", "jpeg", "gif", "webp"];
+        const EXT: &[&str] = crate::media::IMAGE_EXTENSIONS;
         #[cfg(not(target_arch = "wasm32"))]
         {
             let _ = ctx;
@@ -469,6 +480,7 @@ impl WorkspaceApp {
         {
             let queue = self.pending_imports.clone();
             let ctx = ctx.clone();
+            let at = at.and_then(|w| self.world_to_screen(w));
             wasm_bindgen_futures::spawn_local(async move {
                 if let Some(file) = rfd::AsyncFileDialog::new()
                     .add_filter("Images", EXT)
@@ -480,6 +492,7 @@ impl WorkspaceApp {
                         name: file.file_name(),
                         bytes,
                         at,
+                        paste: false,
                     });
                     ctx.request_repaint();
                 }
@@ -617,47 +630,170 @@ impl WorkspaceApp {
         }
     }
 
-    fn handle_files(&mut self, ctx: &egui::Context) {
-        let (dropped, hover) = ctx.input(|i| (i.raw.dropped_files.clone(), i.pointer.hover_pos()));
-        let at = hover
-            .filter(|p| self.canvas_rect.contains(*p))
-            .and_then(|p| self.screen_to_world(p));
-        for (i, file) in dropped.into_iter().enumerate() {
-            let at = at.map(|a| a + V2::new(i as f64 * 40.0, i as f64 * 40.0));
-            let name = file
-                .path()
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
+    /// Pasted and dropped content: images, copied image files, and text (which becomes a note).
+    fn handle_media(&mut self, ctx: &egui::Context) {
+        let (dropped, events, hover) = ctx.input(|i| {
+            (
+                i.raw.dropped_files.clone(),
+                i.events.clone(),
+                i.pointer.hover_pos(),
+            )
+        });
+        let pointer = hover.filter(|p| self.canvas_rect.contains(*p));
+        let typing = ctx.egui_wants_keyboard_input();
+
+        // Drag-and-drop. The OS sends no mouse moves during a file drag, so ask it
+        // (desktop) or the browser's drop event (web) where the files were released.
+        if !dropped.is_empty() {
             #[cfg(not(target_arch = "wasm32"))]
-            match file.bytes() {
-                Ok(bytes) => self.import_image(&name, &bytes, at),
-                Err(e) => self.notify(format!("Could not read {name}: {e}")),
-            }
+            let drop_pos = crate::media::os_cursor_pos(ctx).or(pointer);
             #[cfg(target_arch = "wasm32")]
-            {
-                let queue = self.pending_imports.clone();
-                let ctx = ctx.clone();
-                wasm_bindgen_futures::spawn_local(async move {
-                    match file.bytes_async().await {
-                        Ok(bytes) => {
-                            queue.lock().unwrap().push(PendingImport { name, bytes, at });
-                            ctx.request_repaint();
-                        }
-                        Err(e) => log::warn!("could not read {name}: {e}"),
+            let drop_pos = self.web_hooks.take_drop_pos().or(pointer);
+            let drop_pos = drop_pos.filter(|p| self.canvas_rect.contains(*p));
+
+            for (i, file) in dropped.into_iter().enumerate() {
+                let at = drop_pos.map(|p| p + egui::vec2(i as f32 * 24.0, i as f32 * 24.0));
+                let name = file
+                    .path()
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                #[cfg(not(target_arch = "wasm32"))]
+                match file.bytes() {
+                    Ok(bytes) => {
+                        let at = at.and_then(|p| self.screen_to_world(p));
+                        self.import_image(&name, &bytes, at);
                     }
-                });
+                    Err(e) => self.notify(format!("Could not read {name}: {e}")),
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let queue = self.pending_imports.clone();
+                    let ctx = ctx.clone();
+                    wasm_bindgen_futures::spawn_local(async move {
+                        match file.bytes_async().await {
+                            Ok(bytes) => {
+                                queue.lock().unwrap().push(PendingImport {
+                                    name,
+                                    bytes,
+                                    at,
+                                    paste: false,
+                                });
+                                ctx.request_repaint();
+                            }
+                            Err(e) => log::warn!("could not read {name}: {e}"),
+                        }
+                    });
+                }
             }
         }
+
+        // Ctrl+V. Images go on the board even while typing (a text field can't hold them);
+        // text only becomes a note when no text field has focus.
+        let paste_at = pointer.and_then(|p| self.screen_to_world(p));
+        #[cfg(windows)]
+        let pasted = events
+            .iter()
+            .any(|e| matches!(e, egui::Event::Paste(_) | egui::Event::PasteImage(_)));
+        for event in events {
+            match event {
+                egui::Event::PasteImage(img) => match crate::media::encode_png(&img) {
+                    Some(png) => self.import_image("Pasted image", &png, paste_at),
+                    None => self.notify("Could not read the pasted image"),
+                },
+                egui::Event::Paste(text) if !typing => self.paste_text(&text, paste_at),
+                _ => {}
+            }
+        }
+
+        // Files copied in Explorer: egui reports no event for those.
+        #[cfg(windows)]
+        if self.paste_watch.pressed(ctx) && !pasted {
+            for path in crate::media::clipboard_files() {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                if !crate::media::is_image_name(&name) {
+                    self.notify(format!("{name} isn't an image"));
+                    continue;
+                }
+                match std::fs::read(&path) {
+                    Ok(bytes) => self.import_image(&name, &bytes, paste_at),
+                    Err(e) => self.notify(format!("Could not read {name}: {e}")),
+                }
+            }
+        }
+
+        // Imports finished asynchronously (web file reads, web image paste, web file picker).
         let pending = std::mem::take(&mut *self.pending_imports.lock().unwrap());
         for p in pending {
-            self.import_image(&p.name, &p.bytes, p.at);
+            let at = match p.at {
+                Some(screen) => self.screen_to_world(screen),
+                None if p.paste => paste_at,
+                None => None,
+            };
+            self.import_image(&p.name, &p.bytes, at);
         }
+    }
+
+    /// Pasted text: a path to an image file is imported, anything else becomes a note.
+    fn paste_text(&mut self, text: &str, at: Option<V2>) {
+        let trimmed = text.trim().trim_matches('"');
+        if trimmed.is_empty() {
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if crate::media::is_image_name(trimmed) && !trimmed.contains('\n') {
+            let path = std::path::Path::new(trimmed);
+            if path.is_file() {
+                match std::fs::read(path) {
+                    Ok(bytes) => {
+                        let name = path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        self.import_image(&name, &bytes, at);
+                    }
+                    Err(e) => self.notify(format!("Could not read {trimmed}: {e}")),
+                }
+                return;
+            }
+        }
+        self.add_note_with_text(text.trim(), at);
+    }
+
+    /// A note sized roughly to its text.
+    pub fn add_note_with_text(&mut self, text: &str, at: Option<V2>) {
+        let at = at.unwrap_or_else(|| self.view_center());
+        let (Some(p), Some(cur)) = (&mut self.project, self.current) else {
+            return;
+        };
+        // ~32 characters per line at the default width.
+        let lines: usize = text
+            .lines()
+            .map(|l| l.chars().count() / 32 + 1)
+            .sum::<usize>()
+            .max(1);
+        let size = V2::new(280.0, (60.0 + lines as f64 * 22.0).clamp(140.0, 900.0));
+        let kind = WidgetKind::Note {
+            text: text.to_owned(),
+            color: palette::NOTE_YELLOW,
+        };
+        let w = Widget::new(self.ids.widget(), Rect::from_center_size(at, size), kind);
+        let st = &*self.storage;
+        self.selected = p.board(cur, st).map(|b| b.insert(w, st));
     }
 
     pub fn screen_to_world(&self, p: egui::Pos2) -> Option<V2> {
         let b = self.project.as_ref()?.loaded_board(self.current?)?;
         Some(crate::render::Xform::for_camera(&b.camera, self.canvas_rect).to_world(p))
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub fn world_to_screen(&self, w: V2) -> Option<egui::Pos2> {
+        let b = self.project.as_ref()?.loaded_board(self.current?)?;
+        Some(crate::render::Xform::for_camera(&b.camera, self.canvas_rect).to_screen(w))
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
@@ -762,7 +898,7 @@ impl eframe::App for WorkspaceApp {
         self.textures.begin_frame();
         let ctx = ui.ctx().clone();
 
-        self.handle_files(&ctx);
+        self.handle_media(&ctx);
         self.shortcuts(&ctx);
 
         egui::Panel::left("explorer")
