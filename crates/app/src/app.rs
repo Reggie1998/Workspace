@@ -4,7 +4,7 @@ use board_core::{
     BoardId, Camera, Edge, FileKind, IdGen, Rect, Storage, V2, Vault, Widget, WidgetId, WidgetKind,
     storage::{file_name, join, parent, stem},
 };
-use eframe::egui::{self, Color32};
+use eframe::egui;
 use web_time::{Duration, Instant};
 
 use crate::images::{Fingerprint, PendingImport, TextureCache, image_size};
@@ -218,6 +218,9 @@ pub struct AppConfig {
     #[serde(default = "default_code_font")]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub code_font: String,
+    /// How text looks.
+    #[serde(default)]
+    pub look: crate::reading::Look,
     /// Alignment guides and grid snapping while moving and resizing.
     #[serde(default)]
     pub snap: crate::snap::SnapSettings,
@@ -242,6 +245,7 @@ impl Default for AppConfig {
             last: None,
             text_font: default_text_font(),
             code_font: default_code_font(),
+            look: Default::default(),
             snap: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             claude: Default::default(),
@@ -264,12 +268,22 @@ pub struct WorkspaceApp {
     pub note: Option<NotePage>,
     pub notes: NoteCache,
     pub runs: RunCache,
+    /// Whether how text looks was saved since it last changed.
+    pub look_saved: bool,
+    /// The notes and tasks that were open, with their pages' ids.
+    pub pages: std::collections::HashMap<String, u64>,
     pub text_cache: crate::text_cache::TextCache,
     pub selected: Option<WidgetId>,
     pub selected_edge: Option<String>,
     pub editing: Option<Editing>,
     pub drag: Option<Drag>,
     pub textures: TextureCache,
+    /// An image that's open large.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub preview: Option<crate::previews::Preview>,
+    /// What to write in again after that, and for how many frames to ask for it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub write_on: Option<(egui::Id, u8)>,
     pub frame: u64,
     pub stats: DrawStats,
     /// Alignment guide lines to draw while a widget is being moved or resized.
@@ -327,6 +341,9 @@ pub struct WorkspaceApp {
     /// There's a newer version of the app's program file.
     #[cfg(not(target_arch = "wasm32"))]
     pub update_ready: Arc<std::sync::atomic::AtomicBool>,
+    /// Fonts just chosen and read, with the text font's name.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub new_fonts: Arc<Mutex<Option<(String, egui::FontDefinitions)>>>,
     /// How each run was last seen, to notice it finishing.
     #[cfg(not(target_arch = "wasm32"))]
     pub claude_seen: std::collections::HashMap<String, crate::claude::Status>,
@@ -340,7 +357,9 @@ pub struct WorkspaceApp {
 
 impl WorkspaceApp {
     pub fn new(cc: &eframe::CreationContext<'_>, storage: Box<dyn Storage>, vault_name: String, config: AppConfig) -> Self {
-        setup_style(&cc.egui_ctx);
+        crate::theme::setup(&cc.egui_ctx);
+        crate::reading::apply(&cc.egui_ctx, config.look);
+        cc.egui_ctx.set_zoom_factor(crate::reading::look().zoom);
         let seed = web_time::SystemTime::now()
             .duration_since(web_time::UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
@@ -366,11 +385,19 @@ impl WorkspaceApp {
             notes: NoteCache::default(),
             runs: RunCache::default(),
             text_cache: Default::default(),
+            look_saved: true,
+            pages: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            new_fonts: Arc::default(),
             selected: None,
             selected_edge: None,
             editing: None,
             drag: None,
             textures: TextureCache::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            preview: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            write_on: None,
             frame: 0,
             stats: DrawStats::default(),
             canvas_rect: egui::Rect::NOTHING,
@@ -476,6 +503,8 @@ impl WorkspaceApp {
     pub fn flush(&mut self) {
         self.save_note(true);
         self.save_results();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.claude.keep_unsent(true);
         if let Err(e) = self.vault.save(&mut *self.storage) {
             self.notify(format!("Save failed: {e}"));
         }
@@ -542,7 +571,9 @@ impl WorkspaceApp {
         self.save_note(true);
         self.save_results();
         self.reset_selection();
-        self.note = None;
+        if let Some(n) = self.note.take() {
+            self.pages.insert(n.path, n.uid);
+        }
         self.results = None;
         self.result_zones.clear();
         self.picked_image = None;
@@ -594,19 +625,28 @@ impl WorkspaceApp {
         !self.forward.is_empty()
     }
 
+    /// Show a page that was open before, as far down as it was.
+    fn show_again(&mut self, view: View) {
+        self.trail.clear();
+        self.show(view);
+        if let Some(n) = self.note.as_mut()
+            && let Some(uid) = self.pages.get(&n.path)
+        {
+            n.uid = *uid;
+        }
+    }
+
     fn go_back(&mut self) {
         if let Some(v) = self.back.pop() {
             self.forward.push(self.view.clone());
-            self.trail.clear();
-            self.show(v);
+            self.show_again(v);
         }
     }
 
     fn go_forward(&mut self) {
         if let Some(v) = self.forward.pop() {
             self.back.push(self.view.clone());
-            self.trail.clear();
-            self.show(v);
+            self.show_again(v);
         }
     }
 
@@ -986,7 +1026,7 @@ impl WorkspaceApp {
         }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(log) = self.open_task_log()
-            && ctx.memory(|m| m.has_focus(crate::claude_ui::prompt_id(&log)))
+            && (self.preview.is_some() || ctx.memory(|m| m.has_focus(crate::claude_ui::prompt_id(&log))))
         {
             return Some(ImageTarget::Prompt(log));
         }
@@ -1012,9 +1052,7 @@ impl WorkspaceApp {
             Some(ImageTarget::Result(i, part)) => self.add_to_result(i, part, &embed),
             #[cfg(not(target_arch = "wasm32"))]
             Some(ImageTarget::Prompt(log)) => {
-                if let Some(t) = self.claude.get_mut(&log) {
-                    t.draft += &format!(" {embed} ");
-                }
+                self.attach_image(ctx, &log, path);
             }
             None => self.notify("Open a board, a note or a task to add images to it"),
         }
@@ -1592,6 +1630,10 @@ impl WorkspaceApp {
         if fwd {
             self.actions.push(Action::Forward);
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.preview.is_some() {
+            return;
+        }
         // (With a menu open, keys are for the menu.)
         if ctx.egui_wants_keyboard_input() || self.dialog.is_some() || self.switcher.is_some() || egui::Popup::is_any_open(ctx) {
             return;
@@ -1755,6 +1797,8 @@ impl WorkspaceApp {
             self.notify(msg);
         }
         self.save_note(false);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.claude.keep_unsent(false);
         if self.note.as_ref().is_some_and(|n| n.dirty) {
             ctx.request_repaint_after(crate::notes::NOTE_SAVE_DELAY);
         }
@@ -1793,6 +1837,7 @@ impl eframe::App for WorkspaceApp {
         self.textures.begin_frame();
         let ctx = ui.ctx().clone();
 
+        self.keep_look(&ctx);
         self.watch_disk(&ctx);
         #[cfg(not(target_arch = "wasm32"))]
         self.poll_github(&ctx);
@@ -1801,7 +1846,8 @@ impl eframe::App for WorkspaceApp {
 
         egui::Panel::left("explorer")
             .resizable(true)
-            .default_size(260.0)
+            .default_size(300.0)
+            .frame(egui::Frame::new().fill(crate::theme::SIDE).inner_margin(egui::Margin::symmetric(10, 4)))
             .show(ui, |ui| self.explorer(ui));
         // The kanban needs the width, and has nothing to inspect.
         if self.view != View::Tasks {
@@ -1810,6 +1856,7 @@ impl eframe::App for WorkspaceApp {
             egui::Panel::right(if chat { "conversation" } else { "inspector" })
                 .resizable(true)
                 .default_size(if chat { 460.0 } else { 270.0 })
+                .frame(egui::Frame::new().fill(crate::theme::PANEL).inner_margin(if chat { egui::Margin::ZERO } else { egui::Margin::symmetric(8, 2) }))
                 .show(ui, |ui| self.inspector(ui));
         }
         egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
@@ -1838,6 +1885,8 @@ impl eframe::App for WorkspaceApp {
         self.quick_switcher(&ctx);
         #[cfg(not(target_arch = "wasm32"))]
         self.show_alerts(&ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.show_preview(&ctx);
         self.apply_actions(&ctx);
         self.housekeeping(&ctx);
         self.was_typing = ctx.egui_wants_keyboard_input();
@@ -1876,17 +1925,4 @@ fn free_spot(others: &[Rect], center: V2, size: V2) -> V2 {
         }
     }
     center
-}
-
-fn setup_style(ctx: &egui::Context) {
-    ctx.set_theme(egui::Theme::Dark);
-    ctx.all_styles_mut(|style| {
-        let v = &mut style.visuals;
-        v.panel_fill = Color32::from_rgb(24, 25, 29);
-        v.window_fill = Color32::from_rgb(30, 32, 37);
-        v.extreme_bg_color = Color32::from_rgb(16, 17, 20);
-        v.selection.bg_fill = Color32::from_rgb(45, 85, 140);
-        v.widgets.noninteractive.bg_stroke.color = Color32::from_rgb(40, 42, 48);
-        style.spacing.item_spacing = egui::vec2(8.0, 5.0);
-    });
 }

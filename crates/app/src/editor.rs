@@ -9,7 +9,8 @@ use std::sync::Arc;
 
 use eframe::egui::{self, Color32, FontFamily, FontId, Pos2, TextFormat, text::LayoutJob};
 
-use crate::markdown::{self, BODY, Block};
+use crate::markdown::{self, Block};
+use crate::reading::{self, body};
 use crate::render::ACCENT;
 
 pub type Spanned = Arc<Vec<(Block, Range<usize>)>>;
@@ -241,14 +242,13 @@ pub fn title_and_body(text: &str) -> (String, String) {
 
 /// Markdown source as shown while writing: the same sizes as on the page, marks dimmed.
 pub fn source_job(text: &str, wrap: f32) -> LayoutJob {
-    let ink = Color32::from_gray(215);
-    let dim = Color32::from_gray(110);
-    let plain = |size: f32, color: Color32| TextFormat {
-        font_id: FontId::new(size, FontFamily::Proportional),
-        color,
-        ..Default::default()
+    let ink = crate::theme::text();
+    let dim = Color32::from_gray(125);
+    let plain = |size: f32, color: Color32| reading::format(FontId::new(size, FontFamily::Proportional), size, color);
+    let mono = |color: Color32| {
+        let size = body() * 0.875;
+        reading::format(FontId::new(size, FontFamily::Monospace), size, color)
     };
-    let mono = |color: Color32| TextFormat { font_id: FontId::new(13.5, FontFamily::Monospace), color, ..Default::default() };
     let mut job = LayoutJob::default();
     job.wrap.max_width = wrap;
     job.keep_trailing_whitespace = true;
@@ -267,22 +267,26 @@ pub fn source_job(text: &str, wrap: f32) -> LayoutJob {
         }
         let hashes = line.chars().take_while(|c| *c == '#').count();
         let (size, color, mark) = if (1..=6).contains(&hashes) && line[hashes..].starts_with(' ') {
-            (markdown::heading_size(hashes as u8), Color32::WHITE, hashes + 1)
+            (markdown::heading_size(hashes as u8), ink, hashes + 1)
         } else {
-            (BODY, ink, line_marker(line).map_or(0, |(n, _)| n))
+            (body(), ink, line_marker(line).map_or(0, |(n, _)| n))
         };
         job.append(&line[..mark], 0.0, plain(size, dim));
-        inline_marks(&line[mark..], &mut job, &plain(size, color), &plain(size, dim));
+        let mut words = plain(size, color);
+        if hashes > 0 && mark > hashes {
+            words.font_id.family = crate::theme::bold();
+        }
+        inline_marks(&line[mark..], &mut job, &words, &plain(size, dim));
     }
     if text.is_empty() {
-        job.append("", 0.0, plain(BODY, ink));
+        job.append("", 0.0, plain(body(), ink));
     }
     job
 }
 
 /// Bold, code and links within a line.
 fn inline_marks(mut s: &str, job: &mut LayoutJob, ink: &TextFormat, dim: &TextFormat) {
-    let strong = TextFormat { color: Color32::WHITE, ..ink.clone() };
+    let strong = TextFormat { color: crate::theme::strong(), font_id: FontId::new(ink.font_id.size, crate::theme::bold()), ..ink.clone() };
     let code = TextFormat { background: Color32::from_black_alpha(90), ..ink.clone() };
     let link = TextFormat { color: ACCENT, ..ink.clone() };
     while !s.is_empty() {

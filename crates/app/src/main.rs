@@ -8,6 +8,8 @@ mod canvas;
 #[cfg(not(target_arch = "wasm32"))]
 mod chat;
 #[cfg(not(target_arch = "wasm32"))]
+mod previews;
+#[cfg(not(target_arch = "wasm32"))]
 mod chat_bar;
 #[cfg(not(target_arch = "wasm32"))]
 mod claude;
@@ -16,6 +18,7 @@ mod claude_info;
 #[cfg(not(target_arch = "wasm32"))]
 mod claude_ui;
 mod editor;
+mod explorer;
 #[cfg(not(target_arch = "wasm32"))]
 mod fonts;
 #[cfg(not(target_arch = "wasm32"))]
@@ -31,6 +34,7 @@ mod notes;
 mod panels;
 #[cfg(test)]
 mod perf;
+mod reading;
 mod render;
 mod results;
 mod results_ui;
@@ -41,6 +45,9 @@ mod storage;
 mod tasks;
 mod tasks_ui;
 mod text_cache;
+// (Some colours are only for the Claude chat, which the browser version has none of.)
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+mod theme;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod ui_tests;
 #[cfg(not(target_arch = "wasm32"))]
@@ -129,10 +136,10 @@ fn main() -> eframe::Result {
         "Workspace",
         options,
         Box::new(|cc| {
+            let mut app = app::WorkspaceApp::new(cc, Box::new(storage), name, config);
             if let Ok(defs) = fonts.join() {
                 cc.egui_ctx.set_fonts(defs);
             }
-            let mut app = app::WorkspaceApp::new(cc, Box::new(storage), name, config);
             let ctx = cc.egui_ctx.clone();
             app.update_ready = update::watch(move || ctx.request_repaint());
             Ok(Box::new(app))

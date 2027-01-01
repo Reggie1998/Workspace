@@ -12,9 +12,9 @@ use crate::tasks::{self, Card};
 /// A card being dragged to another place.
 struct CardDrag(String);
 
-const BOARD_BG: Color32 = Color32::from_rgb(20, 21, 25);
-const COLUMN_BG: Color32 = Color32::from_rgb(25, 27, 31);
-const CARD_BG: Color32 = Color32::from_rgb(36, 38, 44);
+const BOARD_BG: Color32 = crate::theme::PAGE;
+const COLUMN_BG: Color32 = Color32::from_gray(22);
+const CARD_BG: Color32 = Color32::from_gray(40);
 
 fn stage_color(s: Stage) -> Color32 {
     match s {
@@ -299,13 +299,17 @@ impl WorkspaceApp {
         });
         ui.add_space(4.0);
         if stage == Stage::Todo {
-            let r = ui.add(
-                egui::TextEdit::singleline(&mut self.new_task)
-                    .id(egui::Id::unique("new-task"))
-                    .hint_text("Add a task…")
-                    .margin(egui::vec2(8.0, 6.0))
-                    .desired_width(f32::INFINITY),
-            );
+            let field = egui::TextEdit::singleline(&mut self.new_task)
+                .id(egui::Id::unique("new-task"))
+                .hint_text("Add a task…")
+                .margin(egui::vec2(8.0, 6.0))
+                .desired_width(f32::INFINITY);
+            let r = ui
+                .scope(|ui| {
+                    crate::theme::edged_fields(ui);
+                    ui.add(field)
+                })
+                .inner;
             if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !self.new_task.trim().is_empty() {
                 let title = std::mem::take(&mut self.new_task).trim().to_owned();
                 self.actions.push(Action::AddTask { title, priority: self.new_priority.take(), parent: None });
@@ -408,16 +412,16 @@ impl WorkspaceApp {
         let frame = egui::Frame::new().inner_margin(egui::Margin::symmetric(12, 10)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 4.0;
-            let title = RichText::new(&c.title).size(14.5);
-            let title = if done { title.color(Color32::from_gray(140)) } else { title.color(Color32::from_gray(225)) };
+            let title = RichText::new(&c.title).size(15.0).line_height(Some(20.0));
+            let title = if done { title.color(Color32::from_gray(175)) } else { title.color(crate::theme::text()) };
             ui.add(egui::Label::new(title).wrap().selectable(false));
             if !done {
                 let about = if c.about.is_empty() { "No description yet" } else { c.about.as_str() };
-                let about = RichText::new(about).size(12.0).color(Color32::from_gray(if c.about.is_empty() { 95 } else { 150 }));
+                let about = RichText::new(about).size(13.0).line_height(Some(18.0)).color(Color32::from_gray(if c.about.is_empty() { 150 } else { 190 }));
                 ui.add(egui::Label::new(about).wrap().selectable(false));
             }
             let mut facts: Vec<(String, Color32)> = Vec::new();
-            let weak = Color32::from_gray(130);
+            let weak = Color32::from_gray(175);
             #[cfg(not(target_arch = "wasm32"))]
             if let Some((s, secs, mode)) = run {
                 ui.horizontal(|ui| {
@@ -447,7 +451,7 @@ impl WorkspaceApp {
                 facts.push((format!("#{n}"), weak));
             }
             if let Some(a) = c.created.as_deref().filter(|_| !done).and_then(|d| tasks::age(d, chrono::Local::now().date_naive())) {
-                facts.push((a, Color32::from_gray(105)));
+                facts.push((a, Color32::from_gray(165)));
             }
             {
                 ui.horizontal_wrapped(|ui| {
@@ -463,13 +467,13 @@ impl WorkspaceApp {
         let r = ui.interact(rect, ui.scope_id().with(("card", &c.path)), egui::Sense::click_and_drag());
         r.dnd_set_drag_payload(CardDrag(c.path.clone()));
         let dragged = ui.ctx().is_being_dragged(r.id);
-        let fill = if dragged { CARD_BG.gamma_multiply(0.4) } else if r.hovered() { Color32::from_rgb(44, 47, 54) } else { CARD_BG };
+        let fill = if dragged { CARD_BG.gamma_multiply(0.4) } else if r.hovered() { Color32::from_gray(50) } else { CARD_BG };
         ui.painter().set(bg, egui::Shape::rect_filled(rect, 6.0, fill));
         if dragged && let Some(p) = ui.ctx().pointer_interact_pos() {
             let tip = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("card-drag")));
             let galley = tip.layout(c.title.clone(), egui::FontId::proportional(14.0), Color32::WHITE, 240.0);
             let at = egui::Rect::from_min_size(p + egui::vec2(12.0, 8.0), galley.size());
-            tip.rect_filled(at.expand2(egui::vec2(10.0, 7.0)), 6.0, Color32::from_rgb(52, 56, 66));
+            tip.rect_filled(at.expand2(egui::vec2(10.0, 7.0)), 6.0, Color32::from_gray(58));
             tip.galley(at.min, galley, Color32::WHITE);
         }
         if r.clicked() {
@@ -565,7 +569,7 @@ impl WorkspaceApp {
         ui.horizontal(|ui| {
             for s in Stage::ALL {
                 let on = s == card.stage;
-                let text = RichText::new(s.label()).color(if on { stage_color(s) } else { Color32::from_gray(140) });
+                let text = RichText::new(s.label()).color(if on { Color32::WHITE } else { crate::theme::muted() });
                 if ui.selectable_label(on, text).clicked() && !on {
                     self.actions.push(Action::MoveTask { path: note.path.clone(), stage: s, order: None });
                 }
@@ -599,7 +603,7 @@ impl WorkspaceApp {
             egui::TextEdit::multiline(&mut title)
                 .id(id)
                 .font(egui::FontId::proportional(28.0))
-                .text_color(Color32::from_gray(240))
+                .text_color(crate::theme::strong())
                 .hint_text(RichText::new("What needs doing?").size(28.0))
                 .frame(egui::Frame::NONE)
                 .desired_rows(1)
@@ -671,26 +675,30 @@ impl WorkspaceApp {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let log = card.claude.clone().filter(|log| self.vault.contains(log));
-            ui.horizontal(|ui| {
+            let gap = std::mem::take(&mut ui.spacing_mut().item_spacing.y);
+            crate::chat::bar(ui, |ui| {
                 ui.selectable_value(&mut self.task_details, false, "Claude");
                 ui.selectable_value(&mut self.task_details, true, "Details");
             });
-            ui.separator();
-            if !self.task_details {
-                match &log {
-                    Some(log) => self.chat(ui, log),
-                    None => {
-                        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                        ui.label(RichText::new("Claude gets the title, the description, and the notes, images and board items it links to. You can follow what it does here, and write to it while it works.").weak());
-                        ui.add_space(8.0);
-                        self.start_claude(ui, &path, "Run with Claude");
-                        });
-                    }
-                }
-                return;
+            if !self.task_details
+                && let Some(log) = &log
+            {
+                return self.chat(ui, log);
             }
+            ui.spacing_mut().item_spacing.y = gap;
         }
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| self.task_details_tab(ui, &path, &card, &links));
+        let edge = egui::Margin { left: 16, right: 12, top: 10, bottom: 0 };
+        egui::Frame::new().inner_margin(edge).show(ui, |ui| {
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                #[cfg(not(target_arch = "wasm32"))]
+                if !self.task_details {
+                    ui.label(RichText::new("Claude gets the title, the description, and the notes, images and board items it links to. You can follow what it does here, and write to it while it works.").weak());
+                    ui.add_space(8.0);
+                    return self.start_claude(ui, &path, "Run with Claude");
+                }
+                self.task_details_tab(ui, &path, &card, &links);
+            });
+        });
     }
 
     /// The choices for a run, and the button that starts it.

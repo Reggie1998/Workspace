@@ -49,12 +49,13 @@ impl Bench {
         st.write("Board.canvas", br#"{"nodes":[{"id":"n1","type":"text","text":"Slow in the forest\nmostly trees","x":0,"y":0,"width":260,"height":120}],"edges":[]}"#)
             .unwrap();
         let builder = Harness::builder().with_size(vec2(1440.0, 900.0)).with_accessibility_check(false);
-        let builder = if draw { builder.wgpu() } else { builder };
+        let builder = if draw { builder.with_pixels_per_point(1.5).wgpu() } else { builder };
         let h = builder.build_eframe(move |cc| {
+            let app = WorkspaceApp::new(cc, Box::new(st), "Test".into(), AppConfig::default());
             if draw {
                 cc.egui_ctx.set_fonts(crate::fonts::load("Lato", "Cascadia Code"));
             }
-            WorkspaceApp::new(cc, Box::new(st), "Test".into(), AppConfig::default())
+            app
         });
         let mut b = Self { h, dir };
         b.steps(3);
@@ -96,6 +97,17 @@ impl Bench {
 
     fn at(&self, label: &str) -> Pos2 {
         self.h.get_by_label(label).rect().center()
+    }
+
+    /// Something in the sidebar, where its name may be elsewhere too.
+    fn side(&self, label: &str) -> Pos2 {
+        let all = self.h.query_all_by_label(label).map(|n| n.rect().center());
+        all.min_by(|a, b| a.x.total_cmp(&b.x)).unwrap_or_else(|| panic!("no {label}"))
+    }
+
+    fn click_side(&mut self, label: &str) {
+        let at = self.side(label);
+        self.button(at, PointerButton::Primary);
     }
 
     fn write(&mut self, t: &str) {
@@ -407,6 +419,200 @@ fn priorities_and_parts_on_the_board_of_tasks() {
     assert_eq!(b.card("Left sleeve").parent.as_deref(), Some("_tasks/Armor.md"));
 }
 
+/// The sidebar: a box for every top folder, the app's own folders below, and a search.
+#[test]
+fn text_is_adjusted_while_looking_at_it() {
+    use crate::reading::{Look, look};
+    let mut b = Bench::new(&[("Forest.md", "# Forest\n\nDense but readable.\n\nAnother paragraph.")]);
+    b.open("Forest.md");
+    let apart = |b: &Bench| b.at("Another paragraph.").y - b.at("Dense but readable.").y;
+    let before = apart(&b);
+    b.click("Aa");
+    b.click("Sharp");
+    assert!(!look().soft && !b.app().config.look.soft);
+    // The menu stays open, and the whole app's size is remembered too.
+    b.click("Larger");
+    b.steps(3);
+    assert!((b.h.ctx.zoom_factor() - 1.1).abs() < 0.01 && (b.app().config.look.zoom - 1.1).abs() < 0.01);
+    b.click("Back to normal");
+    b.steps(3);
+    assert_eq!((look(), b.app().config.look, b.h.ctx.zoom_factor()), (Look::default(), Look::default(), 1.0));
+    b.key(Key::Escape);
+    // Bigger text, further apart.
+    let ctx = b.h.ctx.clone();
+    b.app().set_look(&ctx, Look { size: 22.0, lines: 1.8, ..Look::default() });
+    b.steps(3);
+    assert!(apart(&b) > before * 1.3, "{} then {}", before, apart(&b));
+}
+
+#[test]
+fn the_sidebar() {
+    let mut b = Bench::new(&[
+        ("World/Cave/Cave - Build.md", "x"),
+        ("World/Cave/Map.canvas", "{}"),
+        ("Home.md", "opens first"),
+        ("Plans.md", "x"),
+        ("_tasks/One.md", "---\ntask: true\n---\n# One\n"),
+    ]);
+    assert!(b.side("World").y < b.at("Plans").y && b.at("Kept by the app").y < b.at("Task files").y && b.at("Plans").y < b.at("Attachments").y);
+    b.click_side("World");
+    b.click_side("Cave");
+    b.click("Build"); // "Cave - " goes without saying in there
+    assert_eq!(b.app().view, View::Note("World/Cave/Cave - Build.md".into()));
+
+    // Into another folder by dragging, from its box to a file's place beside it.
+    let (from, to) = (b.at("Plans"), b.side("World"));
+    b.drag(from, to);
+    assert!(b.dir.join("World/Plans.md").exists());
+
+    // Pinning, and folding that part away.
+    let at = b.at("Map");
+    b.button(at, PointerButton::Secondary);
+    b.click("Pin");
+    assert!(b.at("Pinned").y < b.at("Files").y);
+    assert_eq!(b.h.query_all_by_label("Map").count(), 2);
+    b.click("Pinned");
+    assert_eq!(b.h.query_all_by_label("Map").count(), 1);
+
+    b.click_side("World"); // folded; found all the same
+    assert!(b.h.query_by_label("Map").is_none());
+    b.h.ctx.memory_mut(|m| m.request_focus(egui::Id::unique("find-file").with("box")));
+    b.steps(1);
+    b.write("mAp");
+    b.h.get_by_label("Map");
+    assert!(b.h.query_by_label("Files").is_none());
+    b.key(Key::Enter);
+    assert_eq!(b.app().view, View::Board("World/Cave/Map.canvas".into()));
+}
+
+/// Looking at an image, or at another page and back, leaves a page as far down as it was.
+#[test]
+fn a_page_stays_where_it_was() {
+    const TASK: &str = "_tasks/Trees.md";
+    let lines = |what: &str| (0..60).map(|n| format!("{what} {n}\n\n")).collect::<String>();
+    let text = format!("---\ntask: true\nstage: doing\n---\n# Trees\n\n{}![[after.png]]\n\n{}", lines("above"), lines("below"));
+    let mut b = Bench::new(&[(TASK, &text), ("Other.md", "x")]);
+    b.open(TASK);
+    b.h.event(Event::PointerMoved(pos2(700.0, 500.0)));
+    b.h.event(Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, -2600.0), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Unknown, modifiers: Modifiers::NONE });
+    b.steps(40);
+    let was = b.at("below 0");
+    assert!(was.y > 300.0 && was.y < 850.0, "{was:?}");
+
+    let image = was - vec2(-60.0, 150.0);
+    b.h.ctx.options_mut(|o| o.input_options.max_double_click_delay = 2.0); // steps are long
+    b.h.event(Event::PointerMoved(image));
+    b.steps(1);
+    for _ in 0..2 {
+        for pressed in [true, false] {
+            b.h.event(Event::PointerButton { pos: image, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+        }
+        b.steps(1); // (a whole click at once, or they'd be too far apart for a double one)
+    }
+    b.steps(2);
+    assert!(b.app().preview.is_some());
+    b.key(Key::Escape);
+    b.steps(3);
+    assert!(b.app().preview.is_none());
+    assert_eq!((b.app().view.clone(), b.at("below 0")), (View::Task(TASK.into()), was));
+
+    b.open("Other.md");
+    b.act(Action::Back);
+    b.steps(3);
+    assert_eq!((b.app().view.clone(), b.at("below 0")), (View::Task(TASK.into()), was));
+}
+
+/// Steps are folded into a line; opening it shows them, and opening one what came of it.
+#[test]
+fn steps_fold() {
+    use serde_json::json;
+    let mut b = Bench::new(&[("_tasks/Trees.md", "---\ntask: true\nstage: doing\nclaude: \"[[_claude/Trees]]\"\n---\n# Trees\n"), ("_claude/Trees.md", LOG)]);
+    b.app().load_log("_claude/Trees.md");
+    let t = b.app().claude.get_mut("_claude/Trees.md").unwrap();
+    t.rounds.push(crate::claude::Round { prompt: "Go on".into(), ..Default::default() });
+    for (id, about, command) in [("1", "Look at the tests", "cat tests"), ("2", "Build the game", "dotnet build")] {
+        t.handle(&json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": id, "name": "Bash", "input": {"command": command, "description": about}}]}}));
+    }
+    t.handle(&json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "1", "content": "no such file", "is_error": true}]}}));
+    assert_eq!(t.acting().unwrap().0.title(), "Build the game");
+    b.open("_tasks/Trees.md");
+    assert!(b.h.query_by_label("cat tests").is_none());
+    b.click("Look at the tests"); // the last one that's over names them
+    b.h.get_by_label("Build the game");
+    b.click("cat tests");
+    b.h.get_by_label_contains("no such file");
+}
+
+/// Images for Claude sit above the text with a small picture, open large, and go along.
+#[test]
+fn images_in_the_chat_box() {
+    let mut b = Bench::new(&[("_tasks/Trees.md", "---\ntask: true\nstage: doing\nclaude: \"[[_claude/Trees]]\"\n---\n# Trees\n"), ("_claude/Trees.md", LOG)]);
+    const TREES: &str = "_claude/Trees.md";
+    b.open("_tasks/Trees.md");
+    let id = crate::claude_ui::prompt_id(TREES);
+    b.h.ctx.memory_mut(|m| m.request_focus(id));
+    b.steps(2);
+    b.write("Like this");
+    let paste = |b: &mut Bench, c| {
+        b.h.event(Event::PasteImage(std::sync::Arc::new(egui::ColorImage::filled([8, 8], c))));
+        b.steps(3);
+    };
+    paste(&mut b, egui::Color32::RED);
+    let t = b.app().claude.get(TREES).unwrap();
+    assert_eq!((t.draft.as_str(), t.images.len()), ("Like this [Pasted image 1] ", 1));
+    assert!(t.images[0].path.contains("Pasted image 20"));
+    b.write("- too dark");
+
+    // Large, and closed again in each way; then writing goes on.
+    for way in ["key", "cross", "beside"] {
+        b.click("Pasted image 1");
+        assert!(b.app().preview.is_some());
+        b.click("As large as it fits");
+        assert!(b.app().preview.as_ref().unwrap().big);
+        b.click("Smaller");
+        match way {
+            "key" => b.key(Key::Escape),
+            "cross" => b.click("Close"),
+            _ => b.button(pos2(700.0, 890.0), PointerButton::Primary),
+        }
+        assert!(b.app().preview.is_none(), "{way}");
+        assert_eq!(b.app().view, View::Task("_tasks/Trees.md".into()));
+        assert!(b.h.ctx.memory(|m| m.has_focus(id)), "{way}");
+    }
+
+    // The next goes in where the cursor is, and removing one takes its name along.
+    for _ in 0..10 {
+        b.key(Key::ArrowLeft);
+    }
+    let ctx = b.h.ctx.clone();
+    b.app().attach_image(&ctx, TREES, "_attachments/after.png".into());
+    b.steps(2);
+    b.write("is better, ");
+    assert_eq!(b.app().claude.get(TREES).unwrap().draft, "Like this [Pasted image 1] [after] is better, - too dark");
+    b.h.get_by_label("after");
+    b.click("Remove Pasted image 1");
+    let after = crate::claude::Attached { path: "_attachments/after.png".into(), name: "after".into() };
+    assert_eq!(b.app().claude.get(TREES).unwrap().images, std::slice::from_ref(&after));
+
+    // What isn't sent is there again the next time.
+    b.app().flush();
+    let mut again = crate::claude::Tasks::new(b.h.ctx.clone(), b.dir.clone());
+    assert!(again.load(TREES, LOG));
+    let t = again.get(TREES).unwrap();
+    assert_eq!((t.draft.as_str(), t.images.as_slice()), ("Like this [after] is better, - too dark", &[after][..]));
+
+    // Sent, it's a chip too, and nothing is left behind.
+    b.app().claude.get_mut(TREES).unwrap().rounds.push(crate::claude::Round { prompt: "Like this\n\n![[after.png|after]]".into(), ..Default::default() });
+    b.app().claude.get_mut(TREES).unwrap().images.clear();
+    b.app().claude.get_mut(TREES).unwrap().draft.clear();
+    b.steps(3);
+    b.click("after");
+    assert_eq!(b.app().preview.as_ref().unwrap().source, crate::previews::Source::Vault("_attachments/after.png".into()));
+    b.key(Key::Escape);
+    b.app().flush();
+    assert_eq!(std::fs::read_to_string(b.dir.join(".workspace/drafts.json")).unwrap(), "{}");
+}
+
 /// The whole way through the app, with the stand-in Claude: run a task, watch it, answer
 /// it, and let it split off another one.
 #[test]
@@ -432,6 +638,8 @@ fn claude_chats_and_splits_off_a_task() {
     };
     wait(&mut b, &log, Status::NeedsYou);
     b.h.get_by_label("Claude wants to run");
+    wait_for(&mut b, |a| a.claude.get(&log).unwrap().info.window > 0); // not only once it's done
+    b.h.get_by_label("25%");
     let part = b.card("A separate part");
     assert_eq!(part.parent.as_deref(), Some("_tasks/Big job.md"));
     let part_log = part.claude.expect("it was started");
@@ -443,7 +651,11 @@ fn claude_chats_and_splits_off_a_task() {
     b.h.ctx.memory_mut(|m| m.request_focus(id));
     b.steps(1);
     b.write("no building today");
+    let ctx = b.h.ctx.clone();
+    b.app().attach_image(&ctx, &log, "_attachments/after.png".into());
+    b.steps(2);
     b.key(Key::Enter);
+    assert!(b.app().claude.get(&log).unwrap().images.is_empty(), "sent along");
     wait(&mut b, &log, Status::Done);
     assert_eq!(b.card("Big job").stage, Stage::Review);
     b.h.get_by_label_contains("I didn't build it.");
@@ -492,7 +704,7 @@ fn claude_chats_and_splits_off_a_task() {
     let text = b.text(&log);
     let back = crate::claude::Task::from_note(&log, &text, b.dir.clone()).unwrap();
     assert_eq!(back.rounds.len(), 2);
-    assert!(text.contains("- Make a task `A separate part`") && text.contains("## Reply\nno building today"), "{text}");
+    assert!(text.contains("- Make a task `A separate part`") && text.contains("## Reply\nno building today [after]\n\n![[after.png|after]]"), "{text}");
 }
 
 /// The same with the real Claude, on its cheapest model, to notice if what it sends changes.
@@ -509,12 +721,13 @@ fn the_real_claude_works() {
     b.click("Run with Claude");
     let log = b.card("Smoke test").claude.unwrap();
     let start = std::time::Instant::now();
-    let (mut streamed, mut asked) = (false, 0);
+    let (mut streamed, mut asked, mut fill_known) = (false, 0, false);
     loop {
         std::thread::sleep(std::time::Duration::from_millis(30));
         b.steps(1);
         let t = b.app().claude.get(&log).unwrap();
         streamed |= !t.live.is_empty();
+        fill_known |= t.status.is_busy() && t.info.window > 0;
         match t.status {
             Status::NeedsYou => {
                 asked += 1;
@@ -533,7 +746,7 @@ fn the_real_claude_works() {
     println!("asked {asked} times, streamed: {streamed}\n{text}");
     assert_eq!(b.card("Second half").parent.as_deref(), Some("_tasks/Smoke test.md"));
     assert!(b.dir.join("hello.txt").exists());
-    assert!(streamed);
+    assert!(streamed && fill_known);
     assert_eq!(asked, 1, "the second time it may");
     assert_eq!(std::fs::read_to_string(b.dir.join("made.txt")).unwrap(), "xx");
 }
@@ -615,7 +828,17 @@ fn draw_the_screens() {
     let t3 = task("The bear trap should root for two seconds and show a ring first", "todo", 2, "priority: 2\nissue: 14\nparent: \"[[_tasks/Roll gets two charges]]\"\ncreated: 2026-12-29\n", "See [[Ideas|the ideas]]. ![[after.png]]\n\n- [ ] ring\n- [ ] root");
     let t4 = task("Dash trail", "doing", 1, "", "x");
     let t5 = task("Title screen", "done", 1, "issue: 3\n", "");
+    let board = "{}";
     let files = [
+        ("Content/Misty Valley/Enemies/Goblin Scout.canvas", board),
+        ("Content/Misty Valley/Enemies/Goblin Riverside Archer with a long name.canvas", board),
+        ("Content/Misty Valley/Enemies/Enemy directory.md", "x"),
+        ("Content/Misty Valley/Misty Valley - Build.md", "x"),
+        ("Content/Misty Valley/Valley map.html", "x"),
+        ("Content/Pinewood/Spiders.md", "x"),
+        ("API/Combat/Skills.md", "x"),
+        ("Design/Crossbow Plan.md", "x"),
+        ("Untitled.base", "x"),
         ("Forest.md", note),
         ("Ideas.md", "- a\n- b\n"),
         ("_tasks/Trees are slow to draw.md", &trees),
@@ -631,8 +854,28 @@ fn draw_the_screens() {
         b.steps(4);
         b.h.render().unwrap().save(out.join(format!("{name}.png"))).unwrap();
     };
-    b.open("Forest.md");
+    b.app().vault.bookmarks.add("Forest.md", false, 1);
+    b.app().vault.bookmarks.add("Content/Misty Valley", true, 2);
+    b.act(Action::ShowFolder("Content/Misty Valley/Enemies".into()));
+    b.open("Content/Misty Valley/Enemies/Goblin Scout.canvas");
+    shoot(&mut b, "sidebar");
+    b.act(Action::Open("Forest.md".into()));
+    for d in ["Content/Misty Valley", "Content"] {
+        b.app().vault.set_folder_open(d, false);
+    }
     shoot(&mut b, "note");
+    b.click("Aa");
+    shoot(&mut b, "text-menu");
+    for (font, name) in [("Segoe UI", "note-segoe"), ("Lato", "note-lato")] {
+        if b.h.query_by_label(font).is_some() {
+            b.click(font);
+            std::thread::sleep(std::time::Duration::from_millis(700)); // it's read in the background
+            b.steps(2);
+            assert!(b.app().new_fonts.lock().unwrap().is_none() && b.app().config.text_font == font);
+            shoot(&mut b, name);
+        }
+    }
+    b.key(Key::Escape);
     let p = b.at("Block out the paths");
     b.button(p, PointerButton::Primary);
     shoot(&mut b, "note-writing");
@@ -652,6 +895,7 @@ fn draw_the_screens() {
     {
         use crate::claude::Task;
         let log = "_claude/Trees.md";
+        let shots = b.dir.clone();
         let line = |t: &mut Task, v: serde_json::Value| {
             t.handle(&v);
         };
@@ -670,7 +914,24 @@ fn draw_the_screens() {
         for id in ["2", "3"] {
             line(t, serde_json::json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": id, "content": "ok"}]}}));
         }
+        line(t, serde_json::json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "It builds. Now how it **looks**."}]}}));
+        for (id, f) in [("4", "before.png"), ("5", "after.png")] {
+            line(t, serde_json::json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": id, "name": "Read", "input": {"file_path": shots.join("_attachments").join(f)}}]}}));
+            line(t, serde_json::json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": id, "content": "ok"}]}}));
+        }
+        for (id, about, command, bad) in [("6", "Look at the night lights", "grep -rn Night Assets/Scripts | head -40", false), ("7", "Play the forest at night", "unity command script eval --timeout 200", true), ("8", "Play it again with more lights", "python - <<'EOF'", false)] {
+            line(t, serde_json::json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": id, "name": "Bash", "input": {"command": command, "description": about}}]}}));
+            line(t, serde_json::json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": id, "content": "3 lights", "is_error": bad}]}}));
+        }
         line(t, serde_json::json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "Night uses the same material, so that's fine. Now the build:"}]}}));
+        line(t, serde_json::json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "9", "name": "Bash", "input": {"command": "dotnet build Game.sln", "description": "Build the whole game"}}]}}));
+        t.info = crate::claude_info::Info { model: "claude-opus-5-6".into(), context: 145_000, window: 200_000, ..Default::default() };
+        t.status = crate::claude::Status::Running;
+        b.open("_tasks/Trees are slow to draw.md");
+        shoot(&mut b, "chat-running");
+        b.click("Play it again with more lights");
+        shoot(&mut b, "chat-steps");
+        let t = b.app().claude.get_mut(log).unwrap();
         line(t, serde_json::json!({"type": "control_request", "request_id": "9", "request": {"subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "dotnet build Game.sln"}}}));
         line(t, serde_json::json!({"type": "control_request", "request_id": "10", "request": {"subtype": "can_use_tool", "tool_name": "mcp__blender__execute_blender_code", "input": {"code": "bpy.ops.mesh.primitive_cube_add()"}}}));
         for (id, kind, about) in [("h1", "Explore", "Find every tree prefab"), ("h2", "general-purpose", "Measure the frame time")] {
@@ -701,6 +962,22 @@ fn draw_the_screens() {
         shoot(&mut b, &format!("menu-{m}"));
         b.key(Key::Escape);
     }
+    let t = b.app().claude.get_mut("_claude/Trees.md").unwrap();
+    t.draft = "[Pasted image 2] - the torches should be a lot more visible\n[after] is how bright I'd like it".into();
+    let image = |path: &str, name: &str| crate::claude::Attached { path: format!("_attachments/{path}.png"), name: name.into() };
+    t.images = vec![image("Pasted image 20270101175637", "Pasted image 2"), image("after", "after")];
+    t.rounds.push(crate::claude::Round { prompt: "[Pasted image 1] - the trees look like this at night\n\n![[before.png|Pasted image 1]]".into(), ..Default::default() });
+    std::fs::copy(b.dir.join("_attachments/before.png"), b.dir.join("_attachments/Pasted image 20270101175637.png")).unwrap();
+    b.h.ctx.memory_mut(|m| m.request_focus(crate::claude_ui::prompt_id("_claude/Trees.md")));
+    shoot(&mut b, "chat-images");
+    b.click("Pasted image 2");
+    shoot(&mut b, "chat-image-large");
+    b.click("As large as it fits");
+    shoot(&mut b, "chat-image-larger");
+    b.key(Key::Escape);
+    let t = b.app().claude.get_mut("_claude/Trees.md").unwrap();
+    t.images.clear();
+    t.rounds.pop();
     b.app().claude.get_mut("_claude/Trees.md").unwrap().draft = "/co".into();
     shoot(&mut b, "chat-commands");
     b.app().claude.get_mut("_claude/Trees.md").unwrap().draft.clear();

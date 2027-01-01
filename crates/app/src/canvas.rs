@@ -99,7 +99,7 @@ impl WorkspaceApp {
         }
 
         // A file dragged from the sidebar (the tree, or bookmarks). Folders don't go on boards.
-        let tree_file = response.dnd_hover_payload::<crate::panels::TreeDrag>().is_some_and(|d| !d.folder);
+        let tree_file = response.dnd_hover_payload::<crate::explorer::TreeDrag>().is_some_and(|d| !d.folder);
         if response.dnd_hover_payload::<String>().is_some() || tree_file {
             painter.rect_stroke(
                 rect.shrink(4.0),
@@ -110,7 +110,7 @@ impl WorkspaceApp {
         }
         // (Taking a payload as the wrong type drops it, so ask for the type it is.)
         let dropped = if tree_file {
-            response.dnd_release_payload::<crate::panels::TreeDrag>().map(|d| d.path.clone())
+            response.dnd_release_payload::<crate::explorer::TreeDrag>().map(|d| d.path.clone())
         } else {
             response.dnd_release_payload::<String>().map(|p| (*p).clone())
         };

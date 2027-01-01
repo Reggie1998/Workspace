@@ -300,11 +300,18 @@ impl WorkspaceApp {
         }
         match cmd {
             ClaudeCmd::Reply => {
+                // The images go below the text, as in a note.
+                let images = self.claude.get_mut(&path).map(|t| std::mem::take(&mut t.images)).unwrap_or_default();
+                let links: Vec<String> = images.iter().map(|i| format!("![[{}|{}]]", self.vault.link_text(&i.path), i.name)).collect();
+                let names: String = images.iter().map(|i| format!("[{}] is the image {}\n", i.name, i.path)).collect();
+                if let Some(t) = self.claude.get_mut(&path).filter(|_| !links.is_empty()) {
+                    t.draft = format!("{}\n\n{}", t.draft.trim(), links.join(" ")).trim().to_owned();
+                }
                 let text = self.claude.get(&path).map(|t| t.draft.clone()).unwrap_or_default();
                 self.load_ref_boards(&text);
                 let (refs, _) = self.refs_context(&text, &path);
                 let (linked, _) = self.linked_context(&text, &path);
-                self.claude.reply(&path, &format!("{linked}{refs}"));
+                self.claude.reply(&path, &format!("{names}{linked}{refs}"));
                 // Back from review, if it was there.
                 if let Some(c) = self.task_of(&path).filter(|c| c.stage == Stage::Review) {
                     self.move_task(&c.path, Stage::Doing, None);
@@ -584,26 +591,35 @@ pub fn run_info(ui: &mut egui::Ui, t: &claude::Task, actions: &mut Vec<Action>) 
 }
 
 /// A prompt or reply box that shows board references as their name in purple,
-/// with the link itself small and dim.
-pub fn prompt_box(ui: &mut egui::Ui, path: &str, text: &mut String, hint: &str, rows: usize) {
+/// with the link itself small and dim. (What's around it is up to the caller.)
+pub fn prompt_box(ui: &mut egui::Ui, path: &str, text: &mut String, images: &[claude::Attached], hint: &str, rows: usize) {
     let id = prompt_id(path);
     let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap: f32| {
         let text = buf.as_str();
-        let body = egui::TextStyle::Body.resolve(ui.style());
+        let size = crate::reading::body();
         let small = egui::TextStyle::Small.resolve(ui.style());
-        let plain = egui::TextFormat::simple(body.clone(), ui.visuals().text_color());
-        let name = egui::TextFormat::simple(body, Color32::from_rgb(190, 150, 255));
-        let link = egui::TextFormat::simple(small, ui.visuals().weak_text_color());
+        let plain = crate::reading::format(egui::FontId::proportional(size), size, ui.visuals().text_color());
+        let name = egui::TextFormat { color: Color32::from_rgb(190, 150, 255), ..plain.clone() };
+        let link = egui::TextFormat { font_id: small, color: ui.visuals().weak_text_color(), ..plain.clone() };
+        // (The names of its images stand out too.)
+        let say = |job: &mut egui::text::LayoutJob, mut text: &str| {
+            while let Some((at, n)) = images.iter().filter_map(|i| Some((text.find(&i.mark())?, i.mark().len()))).min() {
+                job.append(&text[..at], 0.0, plain.clone());
+                job.append(&text[at..at + n], 0.0, name.clone());
+                text = &text[at + n..];
+            }
+            job.append(text, 0.0, plain.clone());
+        };
         let mut job = egui::text::LayoutJob::default();
         let mut at = 0;
         for (range, r) in claude::find_refs(text) {
-            job.append(&text[at..range.start], 0.0, plain.clone());
+            say(&mut job, &text[at..range.start]);
             let split = range.start + 1 + r.label.len() + 1; // after "[label]"
             job.append(&text[range.start..split], 0.0, name.clone());
             job.append(&text[split..range.end], 0.0, link.clone());
             at = range.end;
         }
-        job.append(&text[at..], 0.0, plain);
+        say(&mut job, &text[at..]);
         job.wrap.max_width = wrap;
         ui.painter().layout_job(job)
     };
@@ -611,9 +627,11 @@ pub fn prompt_box(ui: &mut egui::Ui, path: &str, text: &mut String, hint: &str, 
     ui.add(
         egui::TextEdit::multiline(text)
             .id(id)
-            .hint_text(hint)
+            .hint_text(crate::reading::prose(hint, crate::reading::body()))
+            .font(egui::FontId::proportional(crate::reading::body()))
             .desired_rows(rows)
             .lock_focus(command)
+            .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 8)))
             .desired_width(f32::INFINITY)
             .layouter(&mut layouter),
     );
