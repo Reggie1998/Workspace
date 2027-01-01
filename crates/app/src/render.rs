@@ -198,6 +198,8 @@ pub struct DrawCtx<'a> {
     pub textures: &'a mut TextureCache,
     pub storage: &'a dyn Storage,
     pub notes: &'a NoteCache,
+    /// Text shown in place of some notes: live Claude task cards.
+    pub overlays: Option<&'a std::collections::HashMap<String, crate::notes::NoteText>>,
     pub runs: &'a mut RunCache,
     pub text: &'a mut TextCache,
     pub frame: u64,
@@ -364,7 +366,8 @@ fn draw_widget(dc: &mut DrawCtx<'_>, painter: &Painter, w: &Widget, sr: egui::Re
             };
             caption(dc.text, &painter, sr, &title, scale, Color32::from_gray(150));
             let notes = dc.notes; // a shared reference, so the note text isn't borrowed from `dc`
-            match notes.get(path) {
+            let overlay = dc.overlays.and_then(|o| o.get(path));
+            match overlay.or_else(|| notes.get(path)) {
                 Some(note) => card_text(dc, &painter, note.key, &note.text, w, sr, scale),
                 None if path.ends_with(".md") && notes.is_missing(path) => {
                     let msg = format!("Missing note: {path}");

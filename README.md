@@ -53,7 +53,12 @@ installed font (default Lato and Cascadia Code; `""` for the built-in ones); res
 | Action | How |
 |---|---|
 | Find / open a file | click it in the tree, or **Ctrl+O** |
-| Note: read / edit | **Ctrl+E** or the *Edit* button; edits save ~0.7 s after you stop typing |
+| Write in a note | click any paragraph, list or table and type; click below the text to add to the end. **Esc** stops writing. Saves ~0.7 s after you stop typing. **Ctrl+Z** / **Ctrl+Y** undo and redo |
+| Move, copy, delete a block | drag the dots on its left; right-click it for the rest (*Add sticky note below*, *Make a task of this*, *Add to canvas ▸*) |
+| See a note's source | **Ctrl+E** or *Source* |
+| Put something on a canvas | *To canvas* on a note, or *Add to canvas ▸* when you right-click a block, an image or a file |
+| Find a file on disk | right-click it → *Show in Explorer* / *Copy path*; the same buttons are in the side panel |
+| Tasks | **Ctrl+T** or the *Tasks* tab, and again to go back. See below |
 | Back / forward | **Alt+←/→**, mouse back/forward buttons, or the toolbar arrows |
 | Follow a link | click it; a link to a missing note creates the note |
 | Pan | drag empty space (any mouse button) |
@@ -65,12 +70,53 @@ installed font (default Lato and Cascadia Code; `""` for the built-in ones); res
 | New card / text / group | double-click empty space or **N** / **T** / **G**, the toolbar, or right-click |
 | Put a file on a board | drag it from the tree onto the board |
 | Bookmark | right-click a file or folder in the tree → *Bookmark*; bookmarks list at the top of the tree. Shared with Obsidian (`.obsidian/bookmarks.json`) |
-| Image | toolbar *Image*; drag image files onto the board; **Ctrl+V** a screenshot, a copied image, or image files copied in Explorer. In a note being edited, pasting inserts `![[image]]` |
+| Image | toolbar *Image*; drag image files onto the board; **Ctrl+V** a screenshot, a copied image, or image files copied in Explorer. In a note, pasting or dropping puts the image where the pointer is |
+| Copy | select an item and **Ctrl+C** (or right-click → *Copy image* / *Copy text*): an image goes on the system clipboard at full size, to paste into other apps, the browser, or another board (pasting it back here reuses the same file instead of saving a copy); a card or text label copies its text, a link its URL |
+| Move / reorder files | drag a file or folder in the tree onto a folder to move it there (links and boards follow), or between rows to change the order. Hovering a closed folder while dragging opens it. The order is kept in `.workspace/state.json`; right-click a folder → *Sort by name* to go back to alphabetical |
 | Edit card text | double-click (or **Enter**); **Esc** to finish |
 | Open a note / enter a nested board | double-click it (or **Enter**) |
 | Leave a nested board | **Esc** with nothing selected, or the breadcrumb |
 | Remove from board | **Delete** / **Backspace** (files stay in the vault) |
 | Fit everything in view | **F** |
+| Make a task | right-click a block, a board item, a file or a note → *Make a task…*, the *Task* button, or *Add a task…* in the Tasks tab |
+
+## Tasks
+
+The *Tasks* tab is a small kanban: To do, Doing, Review, Done. Drag cards between columns, click one to open it. Each task is a note in `_tasks/` (its column is the `stage` property), so it's also readable in Obsidian and git. A task made from a note, block or board item links back to it.
+
+A task's page is written like any note: title, description, checklists, images.
+
+### Before & after
+
+Below the description, *+ Comparison* gives two sides for images or text: paste or drop an image on either side, or click to write. Two images can be seen side by side or under a slider. *+ Table* is for numbers: with a *Before* and an *After* column, the change is worked out and coloured. They're kept in `_tasks/results/<task>/results.md`. Claude is asked to fill this in when there is something to show.
+
+### GitHub issues
+
+Needs the [GitHub CLI](https://cli.github.com), signed in with `gh auth login`, and a project with a GitHub `origin`. Nothing is sent or fetched until you press *Connect GitHub issues* in the Tasks tab.
+
+- Open issues come in as tasks. Title, description, and done or not (closed or open) are kept the same on both sides. It syncs when you look at the tasks (every 2 minutes), a few seconds after you edit one, and with *Sync*.
+- Your own tasks stay local until you press *Create GitHub issue* on one, or tick *Create an issue for every new task* in the repo's menu. Images, before & after, and Claude's log are never sent.
+- If a task changed on both sides, nothing is overwritten: the task shows both, and you pick *Use mine* or *Use GitHub's*.
+- Deleting a task leaves its issue alone.
+
+### Running Claude on a task
+
+Write the task, then press *Run with Claude* in the side panel. It runs [Claude Code](https://docs.claude.com/en/docs/claude-code) in your project. The task moves to *Doing*, and to *Review* when Claude is finished.
+
+- **Context.** Claude gets the title, the description, and the notes, images and board items it links to. It also knows the vault, and it works in the git project that holds the vault (or the vault itself if there's none).
+- **References.** Right-click a board item (card, note, image, group) → *Copy reference*, then paste it into a task or a reply. It's a markdown link such as `[Recall Arrows](<Design/Archer Map.canvas#node-id>)`, and Claude gets that item in full: a group with everything in it, an image as a file it can look at. Right-clicking empty space gives a reference to everything on screen. *Add to task ▸* puts the reference straight into a task. Clicking it opens the board at that item.
+- **Live.** Its steps (files read, searches, edits, commands) show on the task as they happen. When it's done you see the reply and the files it changed.
+- **Permissions.** File edits are allowed. Anything else, like a build command, stops the task with *Needs you*. *Allow and carry on* allows exactly that command for the rest of the task.
+- **Reply.** A finished task keeps its conversation, so you can send another message.
+- **Several at once.** Every task writes what it's doing and which files it has changed to `.workspace/claude/tasks.md`. Each task is told to read it before editing and when a build fails, and to stay out of files another task is changing. Two tasks in the same folder can either run side by side or, with *Wait for … to finish first* ticked, queue one after another.
+- **Its own copy.** *Work in → Its own copy* runs the task in a git worktree next to the project (`<project>.claude/<name>`), on a branch `claude/<name>`. It starts from your current files, uncommitted changes included. When it's done, *Apply to project* brings its changes into the project and removes the copy; *Discard copy* throws them away. If the same files changed in the project meanwhile, *Apply to project* refuses and changes nothing.
+- **Log.** Each task is a note in `_claude/` with its prompt, steps, replies and changed files. The task links to it with *Open log*. Claude cards already on your boards keep working; *Make a task from it* turns an unstarted one into a task.
+
+Needs the Claude Code CLI: `npm install -g @anthropic-ai/claude-code`, then run `claude` once to sign in. The app looks for `claude` on PATH and in the usual install folders; set `WORKSPACE_CLAUDE` to point it elsewhere.
+
+`cargo test -p workspace claude_tasks_side_by_side -- --ignored` runs three tasks (two in the project, one in its own copy) against a stand-in Claude in `crates/app/test-data` (needs git and Python).
+`cargo test -p workspace issues_sync_both_ways -- --ignored` does the same for the GitHub sync, against a stand-in `gh`.
+`cargo test -p workspace draw_the_screens -- --ignored` draws the main screens to PNG files without opening a window.
 
 ## Layout
 
@@ -108,7 +154,7 @@ also stops a board that contains itself).
 
 * **Browser storage** is `localStorage` (~5 MB). Next step: IndexedDB / OPFS, or the
   File System Access API to open a real folder.
-* **No undo/redo** yet, and single selection only (no box-select).
+* **No undo/redo** on boards yet (notes have it), and single selection only (no box-select).
 * Markdown is rendered by the app itself: no HTML, math rendering, Dataview or other plugins.
   `.base` files are listed but not shown.
 * Rendering uses egui's tessellated shapes. For far more on screen at once, the next step is

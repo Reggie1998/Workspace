@@ -6,17 +6,47 @@ use board_core::{
 };
 use eframe::egui::{self, Color32, RichText};
 
-use crate::app::{Action, Dialog, NewWidget, View, WorkspaceApp};
+use crate::app::{Action, CanvasItem, Dialog, NewWidget, TaskSeed, View, WorkspaceApp};
 use crate::canvas::color_swatches;
 
-fn heading(ui: &mut egui::Ui, text: &str) {
+pub fn heading(ui: &mut egui::Ui, text: &str) {
     ui.label(RichText::new(text).small().strong().color(Color32::from_gray(150)));
 }
 
 /// How a file is listed: notes without `.md`, like Obsidian.
-fn display_name(path: &str) -> &str {
+pub fn display_name(path: &str) -> &str {
     if path.ends_with(".md") || path.ends_with(".canvas") { stem(path) } else { file_name(path) }
 }
+
+/// What a file tree row carries while it's dragged: onto a folder to move it there,
+/// between rows to reorder, or (a file) onto the board to show it there.
+#[derive(Clone, Debug)]
+pub struct TreeDrag {
+    pub path: String,
+    pub folder: bool,
+}
+
+/// A row of the file tree as drawn this frame, for working out where a drag would drop.
+struct TreeRow {
+    rect: egui::Rect,
+    path: String,
+    folder: bool,
+    open: bool,
+    /// Left edge of the row's text, where a drop line starts.
+    indent_x: f32,
+}
+
+/// Where a dragged tree entry would go.
+struct TreeTarget {
+    dir: String,
+    before: Option<String>,
+    /// A line between rows (y), or a folder row (or empty space) to highlight.
+    line: Option<(f32, f32)>,
+    highlight: Option<egui::Rect>,
+}
+
+/// Hovering a closed folder this long while dragging unfolds it.
+const SPRING_OPEN_SECS: f64 = 0.6;
 
 fn badge(kind: FileKind, path: &str) -> Option<String> {
     match kind {
@@ -64,10 +94,15 @@ impl WorkspaceApp {
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 1.0;
             self.bookmarks(ui, current.as_deref(), &mut actions);
-            self.tree(ui, "", 0, current.as_deref(), &mut actions, &mut toggles);
+            let mut rows = Vec::new();
+            self.tree(ui, "", 0, current.as_deref(), &mut actions, &mut toggles, &mut rows);
             // Right-click on empty space below the tree.
             let rest = ui.allocate_response(ui.available_size().max(egui::vec2(1.0, 40.0)), egui::Sense::click());
-            rest.context_menu(|ui| folder_menu(ui, "", &mut actions));
+            rest.context_menu(|ui| {
+                folder_menu(ui, "", &mut actions);
+                sort_button(ui, "", self.vault.has_custom_order(""), &mut actions);
+            });
+            self.tree_drop(ui, &rows, rest.rect, &mut actions, &mut toggles);
         });
         for (dir, open) in toggles {
             self.vault.set_folder_open(&dir, open);
@@ -139,6 +174,7 @@ impl WorkspaceApp {
                                 ui.close();
                             }
                         }
+                        place_buttons(ui, &b.path, actions);
                         if ui.button("Remove bookmark").clicked() {
                             actions.push(Action::Bookmark { path: b.path.clone(), on: false });
                             ui.close();
@@ -150,6 +186,7 @@ impl WorkspaceApp {
         ui.separator();
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn tree(
         &self,
         ui: &mut egui::Ui,
@@ -158,33 +195,41 @@ impl WorkspaceApp {
         current: Option<&str>,
         actions: &mut Vec<Action>,
         toggles: &mut Vec<(String, bool)>,
+        rows: &mut Vec<TreeRow>,
     ) {
         let (dirs, files) = self.vault.children(dir);
         let indent = depth as f32 * 14.0;
+        let row_x = ui.max_rect().x_range();
+        let full_width = |r: egui::Rect| egui::Rect::from_x_y_ranges(row_x, r.y_range());
         for d in dirs {
             let open = self.vault.state.open_folders.contains(d);
             let r = ui
                 .horizontal(|ui| {
                     ui.add_space(indent);
                     let r = ui.add(
-                        egui::Button::selectable(false, format!("    {}", file_name(d))).frame_when_inactive(false),
+                        egui::Button::selectable(false, format!("    {}", file_name(d)))
+                            .frame_when_inactive(false)
+                            .sense(egui::Sense::click_and_drag()),
                     );
                     let at = egui::pos2(r.rect.min.x + 9.0, r.rect.center().y);
                     chevron(ui.painter(), at, if open { Dir::Down } else { Dir::Right }, Color32::from_gray(150));
                     r
                 })
                 .inner;
+            r.dnd_set_drag_payload(TreeDrag { path: d.clone(), folder: true });
+            rows.push(TreeRow { rect: full_width(r.rect), path: d.clone(), folder: true, open, indent_x: r.rect.min.x });
             if r.clicked() {
                 toggles.push((d.clone(), !open));
             }
             r.context_menu(|ui| {
                 folder_menu(ui, d, actions);
+                sort_button(ui, d, self.vault.has_custom_order(d), actions);
                 ui.separator();
                 bookmark_button(ui, d, self.vault.bookmarks.contains(d), actions);
                 item_menu(ui, d, actions);
             });
             if open {
-                self.tree(ui, d, depth + 1, current, actions, toggles);
+                self.tree(ui, d, depth + 1, current, actions, toggles, rows);
             }
         }
         for f in files {
@@ -203,7 +248,8 @@ impl WorkspaceApp {
                     r
                 })
                 .inner;
-            r.dnd_set_drag_payload(f.clone());
+            r.dnd_set_drag_payload(TreeDrag { path: f.clone(), folder: false });
+            rows.push(TreeRow { rect: full_width(r.rect), path: f.clone(), folder: false, open: false, indent_x: r.rect.min.x });
             if r.clicked() {
                 actions.push(Action::Open(f.clone()));
             }
@@ -217,10 +263,17 @@ impl WorkspaceApp {
                     actions.push(Action::AddFile { path: f.clone(), at: None });
                     ui.close();
                 }
+                if let Some(a) = crate::notes::canvas_menu(ui, "Add to canvas", &self.boards(), || CanvasItem::File(f.clone())) {
+                    actions.push(a);
+                }
+                if !crate::tasks::is_task(f) && ui.button("Make a task").on_hover_text("A new task that links to this").clicked() {
+                    actions.push(Action::MakeTask(TaskSeed::about_file(f)));
+                    ui.close();
+                }
                 if ui.button("Copy link").clicked() {
                     let link = self.vault.link_text(f);
                     let embed = if kind == FileKind::Image { "!" } else { "" };
-                    ui.ctx().copy_text(format!("{embed}[[{link}]]"));
+                    actions.push(Action::CopyText(format!("{embed}[[{link}]]")));
                     ui.close();
                 }
                 bookmark_button(ui, f, self.vault.bookmarks.contains(f), actions);
@@ -231,22 +284,168 @@ impl WorkspaceApp {
     }
 
     /// Right side: the open note's outline and backlinks, or the board selection.
+    /// A tree entry being dragged: show where it would land, unfold folders it lingers
+    /// on, scroll at the edges, and move it on release.
+    fn tree_drop(
+        &self,
+        ui: &mut egui::Ui,
+        rows: &[TreeRow],
+        empty_space: egui::Rect,
+        actions: &mut Vec<Action>,
+        toggles: &mut Vec<(String, bool)>,
+    ) {
+        let ctx = ui.ctx().clone();
+        let Some(drag) = egui::DragAndDrop::payload::<TreeDrag>(&ctx) else {
+            return;
+        };
+        let Some(pos) = ctx.pointer_interact_pos() else { return };
+        ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+
+        // What's being dragged, by the pointer (wherever it is: over the board too).
+        let name = if drag.folder { file_name(&drag.path) } else { display_name(&drag.path) };
+        let tip = egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("tree-drag"));
+        let painter = ctx.layer_painter(tip);
+        let galley = painter.layout_no_wrap(name.to_owned(), egui::FontId::proportional(13.0), Color32::WHITE);
+        let at = pos + egui::vec2(14.0, 6.0);
+        painter.rect_filled(egui::Rect::from_min_size(at, galley.size()).expand2(egui::vec2(6.0, 3.0)), 4.0, Color32::from_black_alpha(200));
+        painter.galley(at, galley, Color32::WHITE);
+
+        let clip = ui.clip_rect();
+        if !clip.contains(pos) {
+            ui.data_mut(|d| d.remove::<(String, f64)>(egui::Id::unique("tree-spring")));
+            return;
+        }
+        // Scroll when held near the top or bottom edge.
+        let edge = 28.0;
+        let dy = if pos.y < clip.top() + edge { 10.0 } else if pos.y > clip.bottom() - edge { -10.0 } else { 0.0 };
+        if dy != 0.0 {
+            ui.scroll_with_delta(egui::vec2(0.0, dy));
+            ctx.request_repaint();
+        }
+
+        let target = self.tree_target(&drag, rows, empty_space, pos);
+
+        // Linger on a closed folder to unfold it.
+        let spring = target.as_ref().and_then(|t| {
+            let row = rows.iter().find(|r| r.folder && !r.open && r.path == t.dir && t.highlight == Some(r.rect))?;
+            Some(row.path.clone())
+        });
+        let now = ui.input(|i| i.time);
+        let key = egui::Id::unique("tree-spring");
+        match spring {
+            Some(dir) => {
+                let since = ui.data_mut(|d| {
+                    let e = d.get_temp_mut_or_insert_with(key, || (dir.clone(), now));
+                    if e.0 != dir {
+                        *e = (dir.clone(), now);
+                    }
+                    e.1
+                });
+                if now - since >= SPRING_OPEN_SECS {
+                    toggles.push((dir, true));
+                    ui.data_mut(|d| d.remove::<(String, f64)>(key));
+                } else {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                }
+            }
+            None => ui.data_mut(|d| d.remove::<(String, f64)>(key)),
+        }
+
+        let Some(target) = target else { return };
+        let accent = crate::render::ACCENT;
+        let p = ui.painter();
+        if let Some((x, y)) = target.line {
+            p.hline(x..=clip.right() - 4.0, y, egui::Stroke::new(2.0, accent));
+            p.circle_stroke(egui::pos2(x, y), 3.0, egui::Stroke::new(1.5, accent));
+        }
+        if let Some(r) = target.highlight {
+            p.rect_filled(r, 3.0, accent.gamma_multiply(0.18));
+            p.rect_stroke(r, 3.0, egui::Stroke::new(1.0, accent), egui::StrokeKind::Inside);
+        }
+        if ui.input(|i| i.pointer.any_released()) && egui::DragAndDrop::take_payload::<TreeDrag>(&ctx).is_some() {
+            actions.push(Action::MoveItem { path: drag.path.clone(), dir: target.dir, before: target.before });
+        }
+    }
+
+    /// Where `drag` would land with the pointer at `pos`. A file dropped on a folder goes
+    /// into it, and between files to that spot. A folder dropped on a folder's middle
+    /// goes into it, near its top or bottom edge beside it.
+    fn tree_target(&self, drag: &TreeDrag, rows: &[TreeRow], empty_space: egui::Rect, pos: egui::Pos2) -> Option<TreeTarget> {
+        let inside_dragged = |p: &str| drag.folder && (p == drag.path || p.starts_with(&format!("{}/", drag.path)));
+        // The entry after `path` among its folder's entries of the same kind.
+        let next_sibling = |path: &str, folder: bool| -> Option<String> {
+            let (dirs, files) = self.vault.children(parent(path));
+            let list = if folder { dirs } else { files };
+            let i = list.iter().position(|p| p == path)?;
+            list.get(i + 1).cloned()
+        };
+        let into = |dir: &str, highlight: Option<egui::Rect>| TreeTarget { dir: dir.to_owned(), before: None, line: None, highlight };
+        let folder_row = |dir: &str| rows.iter().find(|r| r.folder && r.path == dir).map(|r| r.rect);
+
+        let Some(row) = rows.iter().find(|r| r.rect.y_range().contains(pos.y)) else {
+            // Below the tree: the vault root.
+            return empty_space.contains(pos).then(|| into("", Some(empty_space)));
+        };
+        if inside_dragged(&row.path) {
+            return None;
+        }
+        let dir = parent(&row.path);
+        let t = (pos.y - row.rect.top()) / row.rect.height().max(1.0);
+        Some(match (drag.folder, row.folder) {
+            (false, true) => into(&row.path, Some(row.rect)),
+            (false, false) => {
+                if t < 0.5 {
+                    TreeTarget { dir: dir.to_owned(), before: Some(row.path.clone()), line: Some((row.indent_x, row.rect.top())), highlight: None }
+                } else {
+                    let before = next_sibling(&row.path, false);
+                    TreeTarget { dir: dir.to_owned(), before, line: Some((row.indent_x, row.rect.bottom())), highlight: None }
+                }
+            }
+            (true, true) if t < 0.25 => {
+                TreeTarget { dir: dir.to_owned(), before: Some(row.path.clone()), line: Some((row.indent_x, row.rect.top())), highlight: None }
+            }
+            (true, true) if t > 0.75 && !row.open => {
+                let before = next_sibling(&row.path, true);
+                TreeTarget { dir: dir.to_owned(), before, line: Some((row.indent_x, row.rect.bottom())), highlight: None }
+            }
+            (true, true) => {
+                // An open folder's lower edge: first inside it.
+                let (dirs, _) = self.vault.children(&row.path);
+                let first = if t > 0.75 { dirs.first().cloned() } else { None };
+                match first {
+                    Some(f) => TreeTarget { dir: row.path.clone(), before: Some(f), line: Some((row.indent_x + 14.0, row.rect.bottom())), highlight: None },
+                    None => into(&row.path, Some(row.rect)),
+                }
+            }
+            // A folder over a file: into that file's folder (folders stay above files).
+            (true, false) => into(dir, if dir.is_empty() { Some(empty_space) } else { folder_row(dir) }),
+        })
+    }
+
     pub fn inspector(&mut self, ui: &mut egui::Ui) {
         ui.add_space(6.0);
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match self.view.clone() {
             View::Note(_) => self.note_inspector(ui),
             View::Board(_) => self.board_inspector(ui),
+            View::Task(_) => self.task_inspector(ui),
             View::Image(p) | View::File(p) => {
                 heading(ui, "FILE");
                 ui.label(&p);
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    if matches!(self.view, View::Image(_)) && ui.button("Copy image").clicked() {
+                        self.actions.push(Action::CopyImage(p.clone()));
+                    }
+                    place_buttons(ui, &p, &mut self.actions);
+                });
                 let links = self.vault.backlinks(&p, &*self.storage);
                 self.backlinks_list(ui, &links);
             }
-            View::Empty => {}
+            View::Empty | View::Tasks => {}
         });
     }
 
-    fn backlinks_list(&mut self, ui: &mut egui::Ui, links: &[(String, usize)]) {
+    pub fn backlinks_list(&mut self, ui: &mut egui::Ui, links: &[(String, usize)]) {
         ui.add_space(10.0);
         heading(ui, &format!("LINKED MENTIONS ({})", links.len()));
         ui.separator();
@@ -265,7 +464,7 @@ impl WorkspaceApp {
         let Some(note) = self.note.as_mut() else { return };
         heading(ui, "OUTLINE");
         ui.separator();
-        let outline = crate::markdown::outline(note.blocks());
+        let outline = crate::markdown::outline(note.blocks().iter().map(|(b, _)| b));
         if outline.is_empty() {
             ui.label(RichText::new("No headings").weak());
         }
@@ -273,7 +472,8 @@ impl WorkspaceApp {
             ui.horizontal(|ui| {
                 ui.add_space((level.saturating_sub(1)) as f32 * 12.0);
                 if ui.link(&title).clicked() {
-                    note.editing = false;
+                    note.source = false;
+                    note.settle(0);
                     note.scroll_to = Some(title.clone());
                 }
             });
@@ -331,6 +531,20 @@ impl WorkspaceApp {
             return;
         };
 
+        #[cfg(not(target_arch = "wasm32"))]
+        if let WidgetKind::File { path, .. } = &original.kind
+            && crate::claude::is_task_path(path)
+        {
+            heading(ui, "CLAUDE'S LOG");
+            ui.separator();
+            crate::claude_ui::panel(ui, &mut self.claude, &*self.storage, path, &mut actions);
+            ui.add_space(10.0);
+            if ui.button("Remove from board").on_hover_text("The log note stays").clicked() {
+                actions.push(Action::Delete(original.id));
+            }
+            self.actions.extend(actions);
+            return;
+        }
         heading(ui, &original.kind_name().to_uppercase());
         ui.separator();
         // Edit a copy and write back only on change, so merely selecting
@@ -396,6 +610,7 @@ impl WorkspaceApp {
                         _ => Action::Open(path.clone()),
                     });
                 }
+                ui.horizontal(|ui| place_buttons(ui, path, &mut actions));
             }
             WidgetKind::Other { kind } => {
                 ui.label(RichText::new(format!("A \"{kind}\" node. It's kept as is.")).weak());
@@ -436,9 +651,26 @@ impl WorkspaceApp {
                 }
             });
             ui.separator();
+            let in_tasks = self.view.in_tasks();
+            if ui.selectable_label(!in_tasks, "Docs").on_hover_text("Notes and boards (Ctrl+T)").clicked() && in_tasks {
+                self.actions.push(Action::ShowDocs);
+            }
+            let open = self.task_cards().iter().filter(|c| c.stage != crate::tasks::Stage::Done).count();
+            let label = if open > 0 { format!("Tasks ({open})") } else { "Tasks".to_owned() };
+            if ui.selectable_label(in_tasks, label).on_hover_text("What there is to do in this project (Ctrl+T)").clicked() {
+                self.actions.push(Action::ShowTasks);
+            }
+            ui.separator();
 
             // Breadcrumb: the folders, then any boards we stepped through.
-            if let Some(path) = self.view.path().map(str::to_owned) {
+            if let View::Task(p) = &self.view {
+                if ui.link("All tasks").clicked() {
+                    self.actions.push(Action::ShowTasks);
+                }
+                ui.label(RichText::new("›").weak());
+                let title = self.note.as_ref().map_or(stem(p), |n| crate::tasks::title(&n.text, p)).to_owned();
+                ui.add(egui::Label::new(RichText::new(title).strong()).truncate());
+            } else if let Some(path) = self.view.path().map(str::to_owned) {
                 let dir = parent(&path);
                 for part in dir.split('/').filter(|p| !p.is_empty()) {
                     ui.label(RichText::new(part).weak());
@@ -471,6 +703,11 @@ impl WorkspaceApp {
                     ui.menu_button(label, |ui| self.snap_menu(ui))
                         .response
                         .on_hover_text("Alignment guides and grid snapping");
+                    let selected = self.selected;
+                    let hint = if selected.is_some() { "Make a task about the selected item" } else { "A new task" };
+                    if ui.button("Task").on_hover_text(hint).clicked() {
+                        self.actions.push(selected.map_or(Action::MakeTask(TaskSeed::default()), Action::TaskFrom));
+                    }
                     if ui.button("Group").on_hover_text("G").clicked() {
                         self.actions.push(Action::Add(NewWidget::Group, None));
                     }
@@ -763,6 +1000,14 @@ fn folder_menu(ui: &mut egui::Ui, dir: &str, actions: &mut Vec<Action>) {
     }
 }
 
+/// "Sort by name", for a folder whose entries were reordered by dragging.
+fn sort_button(ui: &mut egui::Ui, dir: &str, custom: bool, actions: &mut Vec<Action>) {
+    if custom && ui.button("Sort by name").on_hover_text("Forget the order set by dragging").clicked() {
+        actions.push(Action::ClearOrder(dir.to_owned()));
+        ui.close();
+    }
+}
+
 fn bookmark_button(ui: &mut egui::Ui, path: &str, marked: bool, actions: &mut Vec<Action>) {
     if ui.button(if marked { "Remove bookmark" } else { "Bookmark" }).clicked() {
         actions.push(Action::Bookmark { path: path.to_owned(), on: !marked });
@@ -770,17 +1015,34 @@ fn bookmark_button(ui: &mut egui::Ui, path: &str, marked: bool, actions: &mut Ve
     }
 }
 
-fn item_menu(ui: &mut egui::Ui, path: &str, actions: &mut Vec<Action>) {
+/// "Show in Explorer" and "Copy path".
+#[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
+pub fn place_buttons(ui: &mut egui::Ui, path: &str, actions: &mut Vec<Action>) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if ui.button(SHOW_IN_FOLDER).clicked() {
+            actions.push(Action::Reveal(path.to_owned()));
+            ui.close();
+        }
+        if ui.button("Copy path").on_hover_text("Its full location on disk").clicked() {
+            actions.push(Action::CopyPath(path.to_owned()));
+            ui.close();
+        }
+    }
+}
+
+#[cfg(windows)]
+pub const SHOW_IN_FOLDER: &str = "Show in Explorer";
+#[cfg(all(not(windows), not(target_arch = "wasm32")))]
+pub const SHOW_IN_FOLDER: &str = "Show in folder";
+
+pub fn item_menu(ui: &mut egui::Ui, path: &str, actions: &mut Vec<Action>) {
     if ui.button("Rename…").clicked() {
         let name = if path.ends_with(".md") || path.ends_with(".canvas") { stem(path) } else { file_name(path) };
         actions.push(Action::Dialog(Dialog::Rename { path: path.to_owned(), name: name.to_owned() }));
         ui.close();
     }
-    #[cfg(windows)]
-    if ui.button("Show in Explorer").clicked() {
-        actions.push(Action::Reveal(path.to_owned()));
-        ui.close();
-    }
+    place_buttons(ui, path, actions);
     if ui.button("Delete").clicked() {
         actions.push(Action::Dialog(Dialog::Trash { path: path.to_owned() }));
         ui.close();

@@ -4,7 +4,16 @@
 mod app;
 mod canvas;
 #[cfg(not(target_arch = "wasm32"))]
+mod claude;
+#[cfg(not(target_arch = "wasm32"))]
+mod claude_ui;
+mod editor;
+#[cfg(not(target_arch = "wasm32"))]
 mod fonts;
+#[cfg(not(target_arch = "wasm32"))]
+mod github;
+#[cfg(not(target_arch = "wasm32"))]
+mod github_ui;
 mod images;
 mod markdown;
 mod media;
@@ -13,9 +22,17 @@ mod panels;
 #[cfg(test)]
 mod perf;
 mod render;
+mod results;
+mod results_ui;
+#[cfg(not(target_arch = "wasm32"))]
+mod shell;
 mod snap;
 mod storage;
+mod tasks;
+mod tasks_ui;
 mod text_cache;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod ui_tests;
 #[cfg(not(target_arch = "wasm32"))]
 mod watch;
 mod welcome;

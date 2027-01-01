@@ -54,6 +54,31 @@ pub struct VaultState {
     pub last_open: Option<String>,
     #[serde(default)]
     pub open_folders: BTreeSet<String>,
+    /// Folder (`""`: the root) → its entries' names in the order set by dragging them
+    /// in the sidebar. Entries not listed (new files) follow, by name. Folders stay
+    /// above files, as in Obsidian.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub order: BTreeMap<String, Vec<String>>,
+    /// Tasks are kept in step with the project's GitHub issues.
+    #[serde(default)]
+    pub github_issues: bool,
+    /// Every new task gets an issue of its own.
+    #[serde(default)]
+    pub github_new: bool,
+    /// Issues whose task was deleted: they don't come back.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub github_ignored: BTreeSet<u64>,
+}
+
+/// Sort a folder's entries: by the custom order if it has one, else by name.
+fn sort_entries(entries: &mut [String], order: Option<&Vec<String>>) {
+    let name = |p: &String| file_name(p).to_lowercase();
+    match order {
+        None => entries.sort_by_key(name),
+        Some(o) => entries.sort_by_cached_key(|p| {
+            (o.iter().position(|n| n == file_name(p)).unwrap_or(usize::MAX), name(p))
+        }),
+    }
 }
 
 #[derive(Default)]
@@ -141,10 +166,10 @@ impl Vault {
                 self.files.insert(e.path, kind);
             }
         }
-        let key = |p: &String| file_name(p).to_lowercase();
-        for f in self.folders.values_mut() {
-            f.dirs.sort_by_key(key);
-            f.files.sort_by_key(key);
+        for (dir, f) in self.folders.iter_mut() {
+            let order = self.state.order.get(dir);
+            sort_entries(&mut f.dirs, order);
+            sort_entries(&mut f.files, order);
         }
         // Boards whose file disappeared are dropped (unless they have unsaved edits).
         let gone: Vec<BoardId> = self
@@ -345,6 +370,12 @@ impl Vault {
         }
     }
 
+    /// Change the app state; it's saved with the next [`Vault::save`].
+    pub fn edit_state(&mut self, f: impl FnOnce(&mut VaultState)) {
+        f(&mut self.state);
+        self.state_dirty = true;
+    }
+
     pub fn set_folder_open(&mut self, dir: &str, open: bool) {
         let changed = if open {
             self.state.open_folders.insert(dir.to_owned())
@@ -535,6 +566,7 @@ impl Vault {
                 self.state_dirty = true;
             }
         }
+        self.carry_tree_state(from, to);
         self.rescan(storage);
         for (path, text) in note_edits {
             storage.write(&path, text.as_bytes())?;
@@ -567,6 +599,98 @@ impl Vault {
             self.bookmarks.save(storage)?;
         }
         self.save(storage)
+    }
+
+    /// Sidebar state follows a renamed or moved entry: which folders are unfolded,
+    /// custom orders inside a moved folder, and the entry's place in its folder.
+    fn carry_tree_state(&mut self, from: &str, to: &str) {
+        let prefix = format!("{from}/");
+        let remap = |p: &str| -> Option<String> {
+            if p == from { Some(to.to_owned()) } else { p.strip_prefix(&prefix).map(|rest| format!("{to}/{rest}")) }
+        };
+        let open: Vec<String> = self.state.open_folders.iter().filter(|p| remap(p).is_some()).cloned().collect();
+        for p in open {
+            self.state.open_folders.remove(&p);
+            self.state.open_folders.extend(remap(&p));
+            self.state_dirty = true;
+        }
+        let ordered: Vec<String> = self.state.order.keys().filter(|p| remap(p).is_some()).cloned().collect();
+        for p in ordered {
+            if let (Some(list), Some(new)) = (self.state.order.remove(&p), remap(&p)) {
+                self.state.order.insert(new, list);
+            }
+            self.state_dirty = true;
+        }
+        if let Some(list) = self.state.order.get_mut(parent(from))
+            && let Some(i) = list.iter().position(|n| n == file_name(from))
+        {
+            if parent(from) == parent(to) {
+                list[i] = file_name(to).to_owned(); // renamed in place: keeps its spot
+            } else {
+                list.remove(i);
+            }
+            self.state_dirty = true;
+        }
+    }
+
+    /// Move a file or folder into `dir` (`""`: the vault root) and show it just before
+    /// the entry `before` of that folder (`None`: last). Links and boards follow the
+    /// move as with [`Vault::rename`]. Returns the new path.
+    pub fn move_to(
+        &mut self,
+        path: &str,
+        dir: &str,
+        before: Option<&str>,
+        storage: &mut dyn Storage,
+        ids: &mut IdGen,
+    ) -> Result<String, String> {
+        if !self.contains(path) {
+            return Err(format!("{path} not found"));
+        }
+        if !self.is_folder(dir) {
+            return Err(format!("{dir} is not a folder"));
+        }
+        if self.is_folder(path) && (dir == path || dir.starts_with(&format!("{path}/"))) {
+            return Err("A folder can't go inside itself".into());
+        }
+        let name = file_name(path).to_owned();
+        let new_path = join(dir, &name);
+        if new_path != path {
+            self.rename(path, &new_path, storage, ids)?;
+        }
+        // The folder's entries as now shown, with the moved one put back in its new spot.
+        let (dirs, files) = self.children(dir);
+        let mut names: Vec<String> = dirs.iter().chain(files).map(|p| file_name(p).to_owned()).filter(|n| *n != name).collect();
+        let at = before
+            .filter(|b| parent(b) == dir)
+            .and_then(|b| names.iter().position(|n| n == file_name(b)))
+            .unwrap_or(names.len());
+        names.insert(at, name);
+        if self.state.order.get(dir) != Some(&names) {
+            self.state.order.insert(dir.to_owned(), names);
+            self.state_dirty = true;
+            if let Some(f) = self.folders.get_mut(dir) {
+                let order = self.state.order.get(dir);
+                sort_entries(&mut f.dirs, order);
+                sort_entries(&mut f.files, order);
+            }
+        }
+        Ok(new_path)
+    }
+
+    /// Go back to sorting a folder's entries by name.
+    pub fn clear_order(&mut self, dir: &str) {
+        if self.state.order.remove(dir).is_some() {
+            self.state_dirty = true;
+            if let Some(f) = self.folders.get_mut(dir) {
+                sort_entries(&mut f.dirs, None);
+                sort_entries(&mut f.files, None);
+            }
+        }
+    }
+
+    pub fn has_custom_order(&self, dir: &str) -> bool {
+        self.state.order.contains_key(dir)
     }
 
     // ------------------------------------------------------------ backlinks
@@ -701,6 +825,47 @@ mod tests {
         let home = String::from_utf8(st.read("Home.md").unwrap()).unwrap();
         assert!(home.starts_with("Start at [[Mage Class]] and [[Classes/Mage Class#Spells|spells]]"), "{home}");
         assert_eq!(v.kind("Classes/Mage Class.md"), Some(FileKind::Note));
+    }
+
+    fn names(v: &Vault, dir: &str) -> Vec<String> {
+        let (d, f) = v.children(dir);
+        d.iter().chain(f).map(|p| file_name(p).to_owned()).collect()
+    }
+
+    #[test]
+    fn move_to_reorders_within_a_folder() {
+        let (mut st, mut v) = vault();
+        let mut ids = IdGen::new(3);
+        st.write("Alpha.md", b"").unwrap();
+        st.write("Zed.md", b"").unwrap();
+        v.rescan(&st);
+        assert_eq!(names(&v, ""), ["_attachments", "Design", "Maps", "Alpha.md", "Home.md", "Zed.md"]);
+        v.move_to("Zed.md", "", Some("Alpha.md"), &mut st, &mut ids).unwrap();
+        v.move_to("Maps", "", Some("_attachments"), &mut st, &mut ids).unwrap();
+        assert_eq!(names(&v, ""), ["Maps", "_attachments", "Design", "Zed.md", "Alpha.md", "Home.md"]);
+        // The order is kept across a rescan and a reopen, and new files come last.
+        st.write("Beta.md", b"").unwrap();
+        v.save(&mut st).unwrap();
+        let v = Vault::open(&st);
+        assert_eq!(names(&v, ""), ["Maps", "_attachments", "Design", "Zed.md", "Alpha.md", "Home.md", "Beta.md"]);
+    }
+
+    #[test]
+    fn move_to_another_folder_rewrites_links_and_keeps_state() {
+        let (mut st, mut v) = vault();
+        let mut ids = IdGen::new(3);
+        v.set_folder_open("Design", true);
+        v.move_to("Home.md", "Design", Some("Design/Mage Class.md"), &mut st, &mut ids).unwrap();
+        assert_eq!(names(&v, "Design"), ["Home.md", "Mage Class.md"]);
+        // Moving a folder carries its unfolded state and custom order along.
+        v.move_to("Design", "Maps", None, &mut st, &mut ids).unwrap();
+        assert!(v.state.open_folders.contains("Maps/Design"));
+        assert_eq!(names(&v, "Maps/Design"), ["Home.md", "Mage Class.md"]);
+        let canvas = String::from_utf8(st.read("Maps/Mage.canvas").unwrap()).unwrap();
+        assert!(canvas.contains("\"file\":\"Maps/Design/Mage Class.md\""), "{canvas}");
+        assert!(v.move_to("Maps", "Maps/Design", None, &mut st, &mut ids).is_err());
+        v.clear_order("Maps/Design");
+        assert!(!v.has_custom_order("Maps/Design"));
     }
 
     #[test]

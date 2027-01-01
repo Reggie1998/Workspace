@@ -12,7 +12,8 @@ This folder is a **vault**: plain files you can also open in Obsidian.
 
 ## Keys
 - **Ctrl+O** find a file
-- **Ctrl+E** switch a note between reading and editing
+- Click anywhere in a note to write there; **Ctrl+E** shows its source
+- **Ctrl+T** tasks, and back
 - **Alt+←/→** back and forward
 - On a board: **N** card, **T** text, **G** group, **F** fit, **Esc** back out of a nested board
 

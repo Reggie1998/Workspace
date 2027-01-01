@@ -68,6 +68,10 @@ impl WorkspaceApp {
             textures: &mut self.textures,
             storage: &*self.storage,
             notes: &self.notes,
+            #[cfg(not(target_arch = "wasm32"))]
+            overlays: Some(&self.claude.overlays),
+            #[cfg(target_arch = "wasm32")]
+            overlays: None,
             runs: &mut self.runs,
             text: &mut self.text_cache,
             frame: self.frame,
@@ -94,8 +98,9 @@ impl WorkspaceApp {
             painter.circle_filled(*to, 4.0, render::ACCENT);
         }
 
-        // A file dragged from the sidebar.
-        if response.dnd_hover_payload::<String>().is_some() {
+        // A file dragged from the sidebar (the tree, or bookmarks). Folders don't go on boards.
+        let tree_file = response.dnd_hover_payload::<crate::panels::TreeDrag>().is_some_and(|d| !d.folder);
+        if response.dnd_hover_payload::<String>().is_some() || tree_file {
             painter.rect_stroke(
                 rect.shrink(4.0),
                 6.0,
@@ -103,9 +108,15 @@ impl WorkspaceApp {
                 egui::StrokeKind::Inside,
             );
         }
-        if let Some(path) = response.dnd_release_payload::<String>() {
+        // (Taking a payload as the wrong type drops it, so ask for the type it is.)
+        let dropped = if tree_file {
+            response.dnd_release_payload::<crate::panels::TreeDrag>().map(|d| d.path.clone())
+        } else {
+            response.dnd_release_payload::<String>().map(|p| (*p).clone())
+        };
+        if let Some(path) = dropped {
             let at = ui.input(|i| i.pointer.hover_pos()).map(|p| xf.to_world(p));
-            self.actions.push(Action::AddFile { path: (*path).clone(), at });
+            self.actions.push(Action::AddFile { path, at });
         }
 
         // Files being dragged in from the OS.
@@ -374,6 +385,8 @@ impl WorkspaceApp {
         });
         let open_action = target.map(|id| self.open_or_edit(id));
         let selected_edge = self.selected_edge.clone();
+        #[cfg(not(target_arch = "wasm32"))]
+        let open_tasks: Vec<(String, String)> = if egui::Popup::is_any_open(ui.ctx()) { self.open_tasks() } else { Vec::new() };
         let mut recolor: Option<(WidgetId, Option<String>)> = None;
         let mut open_action = open_action;
         response.context_menu(|ui| match (target, &target_kind) {
@@ -395,6 +408,16 @@ impl WorkspaceApp {
                         ui.close();
                     }
                 });
+                let copy_label = match kind {
+                    WidgetKind::Image { .. } => "Copy image",
+                    WidgetKind::Card { .. } | WidgetKind::Label { .. } => "Copy text",
+                    WidgetKind::Link { .. } => "Copy link",
+                    _ => "",
+                };
+                if !copy_label.is_empty() && ui.button(copy_label).on_hover_text("Ctrl+C").clicked() {
+                    actions.push(Action::CopyWidget(id));
+                    ui.close();
+                }
                 if ui.button("Bring to front").clicked() {
                     actions.push(Action::BringToFront(id));
                     ui.close();
@@ -403,6 +426,17 @@ impl WorkspaceApp {
                     actions.push(Action::Delete(id));
                     ui.close();
                 }
+                if let WidgetKind::File { path, .. } | WidgetKind::Image { path } | WidgetKind::Board { path } = kind {
+                    ui.separator();
+                    crate::panels::place_buttons(ui, path, &mut actions);
+                }
+                ui.separator();
+                if ui.button("Make a task about this").on_hover_text("A new task in the Tasks tab, with a link back to this").clicked() {
+                    actions.push(Action::TaskFrom(id));
+                    ui.close();
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                ref_buttons(ui, Some(id), &open_tasks, &mut actions);
             }
             _ if selected_edge.is_some() && target.is_none() => {
                 if ui.button("Delete connection").clicked() {
@@ -427,6 +461,12 @@ impl WorkspaceApp {
                     actions.push(Action::PickImage(at));
                     ui.close();
                 }
+                if ui.button("New task").clicked() {
+                    actions.push(Action::MakeTask(crate::app::TaskSeed::default()));
+                    ui.close();
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                ref_buttons(ui, None, &open_tasks, &mut actions);
                 ui.separator();
                 if ui.button("Zoom to fit").clicked() {
                     actions.push(Action::FitView);
@@ -648,4 +688,27 @@ fn resize(r: Rect, h: Handle, d: V2, aspect: Option<f64>) -> Rect {
         }
     }
     Rect::from_min_max(V2::new(x0, y0), V2::new(x1, y1))
+}
+
+/// "Copy reference" and "Add to task ▸", for an item or (`None`) what's on screen.
+#[cfg(not(target_arch = "wasm32"))]
+fn ref_buttons(ui: &mut egui::Ui, target: Option<WidgetId>, tasks: &[(String, String)], actions: &mut Vec<Action>) {
+    let (copy, hint) = match target {
+        Some(_) => ("Copy reference", "Paste it into a task or a note: it links back to this item, and Claude gets it in full"),
+        None => ("Copy reference to this view", "Paste it into a task: it links back here, and Claude gets everything on screen"),
+    };
+    if ui.button(copy).on_hover_text(hint).clicked() {
+        actions.push(Action::CopyClaudeRef(target));
+        ui.close();
+    }
+    if !tasks.is_empty() {
+        ui.menu_button("Add to task", |ui| {
+            for (path, name) in tasks {
+                if ui.button(name).clicked() {
+                    actions.push(Action::AddClaudeRef { target, task: path.clone() });
+                    ui.close();
+                }
+            }
+        });
+    }
 }
