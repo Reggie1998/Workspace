@@ -437,12 +437,17 @@ pub enum MdClick {
     ToggleTask(usize),
     /// An image was clicked (selects it, for Ctrl+C), or double-clicked (opens it).
     Image { path: String, open: bool },
+    /// Play a video in the place with this key, or stop it.
+    Video { key: u64, video: crate::videos::Video },
+    StopVideo,
 }
 
 pub struct MdCtx<'a> {
     pub resolve: &'a dyn Fn(&str) -> Option<String>,
     pub load_text: &'a dyn Fn(&str) -> Option<String>,
     pub textures: &'a mut TextureCache,
+    /// Shows links to videos as videos, where there are any to show.
+    pub videos: Option<&'a mut crate::videos::Videos>,
     pub storage: &'a dyn board_core::Storage,
     pub frame: u64,
     pub clicks: &'a mut Vec<MdClick>,
@@ -728,6 +733,11 @@ fn show_table(ui: &mut egui::Ui, head: &[Vec<Inline>], rows: &[Vec<Vec<Inline>>]
 }
 
 fn show_para(ui: &mut egui::Ui, v: &[Inline], size: f32, md: &mut MdCtx<'_>) {
+    if md.videos.is_some()
+        && let Some(video) = lone_video(v)
+    {
+        return show_video(ui, video, md);
+    }
     // A paragraph of only embeds (the usual `![[image.png]]` line) shows them as blocks.
     let only_embeds = v.iter().all(|i| match i {
         Inline::Embed { .. } | Inline::Break => true,
@@ -744,7 +754,8 @@ fn show_para(ui: &mut egui::Ui, v: &[Inline], size: f32, md: &mut MdCtx<'_>) {
     }
     // An embed on a line of its own inside a paragraph is shown too, between the text.
     let lines: Vec<&[Inline]> = v.split(|i| matches!(i, Inline::Break)).collect();
-    let is_embed = |l: &[Inline]| matches!(l, [Inline::Embed { .. }]);
+    let videos = md.videos.is_some();
+    let is_embed = |l: &[Inline]| matches!(l, [Inline::Embed { .. }]) || (videos && lone_video(l).is_some());
     if lines.iter().any(|l| is_embed(l)) {
         let mut at = 0;
         while at < lines.len() {
@@ -793,6 +804,62 @@ fn show_para(ui: &mut egui::Ui, v: &[Inline], size: f32, md: &mut MdCtx<'_>) {
             }
         }
     });
+}
+
+/// The video, if a link to one is all there is.
+fn lone_video(v: &[Inline]) -> Option<crate::videos::Video> {
+    let mut all = v.iter().filter(|i| !matches!(i, Inline::Text(t, _) if t.trim().is_empty()));
+    match (all.next()?, all.next()) {
+        (Inline::Link { text, dest, wiki: false, .. }, None) if text == dest => crate::videos::Video::of_link(dest),
+        (Inline::Embed { dest, wiki: false, .. }, None) => crate::videos::Video::of_link(dest),
+        _ => None,
+    }
+}
+
+fn show_video(ui: &mut egui::Ui, video: crate::videos::Video, md: &mut MdCtx<'_>) {
+    use crate::videos;
+    let Some(all) = md.videos.as_deref_mut() else { return };
+    let key = videos::key(("page", &video.id));
+    let playing = all.is_playing(key);
+    let width = ui.available_width().min(680.0);
+    let tall = (width * 9.0 / 16.0).round() + if playing { videos::BAR } else { 0.0 };
+    let (r, hit) = ui.allocate_exact_size(egui::vec2(width, tall), egui::Sense::click());
+    if !ui.is_rect_visible(r) {
+        return;
+    }
+    let title = all.about(ui.ctx(), &video.id).title.clone();
+    let title = if title.is_empty() { "YouTube video".to_owned() } else { title };
+    let tex = all.picture(ui.ctx(), md.textures, &video.id, md.frame);
+    let bar = egui::Rect::from_min_size(r.min, egui::vec2(width, videos::BAR));
+    let round = egui::CornerRadius::same(8);
+    let p = ui.painter();
+    if playing {
+        let body = egui::Rect::from_min_max(bar.left_bottom(), r.max);
+        p.rect_filled(r, round, crate::theme::BAR);
+        videos::paint_picture(p, body, tex, egui::CornerRadius::ZERO);
+        all.show_at(body, ui.clip_rect());
+    } else {
+        videos::paint_picture(p, r, tex, round);
+        p.rect_filled(bar, egui::CornerRadius { sw: 0, se: 0, ..round }, Color32::from_black_alpha(185));
+        videos::paint_button(p, videos::layout(r).button(), hit.hovered());
+    }
+    let ink = Color32::from_gray(232);
+    let mut job = egui::text::LayoutJob::simple_singleline(title, egui::FontId::proportional(15.0), ink);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(width - 20.0 - if playing { 2.0 * videos::BAR } else { 0.0 });
+    let g = p.layout_job(job);
+    p.galley(egui::pos2(bar.left() + 10.0, bar.center().y - g.size().y * 0.5), g, ink);
+    if playing {
+        match videos::bar_buttons(ui, bar, hit.id) {
+            Some(videos::Pressed::Stop) => md.clicks.push(MdClick::StopVideo),
+            Some(videos::Pressed::Browser) => md.clicks.extend([MdClick::StopVideo, MdClick::Url(video.url())]),
+            None => {}
+        }
+        return;
+    }
+    hit.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Play the video"));
+    if hit.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+        md.clicks.push(MdClick::Video { key, video });
+    }
 }
 
 fn link_click(dest: &str) -> MdClick {

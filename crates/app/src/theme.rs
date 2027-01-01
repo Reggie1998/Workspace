@@ -42,6 +42,29 @@ pub const SELECTED: Color32 = Color32::from_rgb(47, 98, 181);
 pub const YOU: Color32 = Color32::from_rgb(43, 74, 125);
 pub const SEND: Color32 = Color32::from_rgb(63, 116, 196);
 
+/// Something is at work: a ring of dots that goes round in steps. (egui's own spinner has
+/// the whole window drawn 60 times a second, which typing then has to wait for when the
+/// graphics card is busy with something else.)
+pub fn busy(ui: &mut egui::Ui, size: f32, color: Color32) {
+    const DOTS: u32 = 8;
+    let (rect, r) = ui.allocate_exact_size(egui::Vec2::splat(size), egui::Sense::hover());
+    r.widget_info(|| egui::WidgetInfo::new(egui::Role::ProgressIndicator));
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let (time, watched) = ui.input(|i| (i.time, i.focused));
+    let per_second = if watched { f64::from(DOTS) } else { 2.0 };
+    let step = (time * per_second).floor();
+    for i in 0..DOTS {
+        let turn = (step as u64 % u64::from(DOTS)) as u32;
+        let age = (turn + DOTS - i) % DOTS;
+        let angle = i as f32 / DOTS as f32 * std::f32::consts::TAU;
+        let fade = 1.0 - age as f32 / DOTS as f32 * 0.85;
+        ui.painter().circle_filled(rect.center() + egui::Vec2::angled(angle) * (size * 0.5 - 1.5), size * 0.11, color.gamma_multiply(fade));
+    }
+    ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(((step + 1.0) / per_second - time).max(0.02)));
+}
+
 const BOLD: &str = "bold";
 
 /// The text font's bold face. (`strong()` only makes text whiter.)

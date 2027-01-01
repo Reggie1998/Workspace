@@ -25,9 +25,15 @@ env_logger = "0.11"
 arboard = "3.7"
 
 [target.'cfg(windows)'.dependencies]
+# Playing videos where they are on a board or page, with the web view Windows comes with.
+wry = { version = "0.58", default-features = false, features = ["os-webview"] }
 # Cursor position during OS file drags, Ctrl+V detection for copied files, showing files in Explorer,
 # and notifications.
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_Storage_FileSystem", "Win32_Graphics_Gdi"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+# (As eframe has it: a test with a real window.)
+winit = { version = "0.30", default-features = false }
 
 # Tests that use the app without a window (and can draw it to an image).
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]

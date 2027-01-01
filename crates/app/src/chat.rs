@@ -164,7 +164,11 @@ impl WorkspaceApp {
                 }
                 match status {
                     Status::Queued => {
-                        ui.label(RichText::new("Waiting for the other task in this folder to finish.").italics().weak());
+                        let names: Vec<String> = self.claude.waits_for(log).iter().map(|t| format!("\"{}\"", t.title)).collect();
+                        ui.label(RichText::new(format!("Starts when {} is done.", names.join(" and "))).italics().weak());
+                        if ui.button("Start now").on_hover_text("Work alongside instead of waiting").clicked() {
+                            self.actions.push(cmd(ClaudeCmd::StartNow));
+                        }
                     }
                     Status::Preparing => {
                         ui.label(RichText::new("Making its own copy of the project…").italics().weak());
@@ -226,7 +230,7 @@ impl WorkspaceApp {
             .frame(egui::Frame::new().fill(theme::BAR).inner_margin(egui::Margin::symmetric(16, 9)))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.add(egui::Spinner::new().size(13.0).color(t.status.color()));
+                    theme::busy(ui, 13.0, t.status.color());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if let Some(d) = acting.and_then(|(_, d)| d).map(|d| d.as_secs()).filter(|d| *d > 0) {
                             ui.label(RichText::new(format!("{}:{:02}", d / 60, d % 60)).size(13.0).weak());
@@ -341,7 +345,7 @@ impl WorkspaceApp {
                 ui.spacing_mut().item_spacing = egui::vec2(8.0, 1.0);
                 ui.horizontal(|ui| {
                     if s.state == StepState::Running {
-                        ui.add(egui::Spinner::new().size(10.0).color(Status::Running.color()));
+                        theme::busy(ui, 10.0, Status::Running.color());
                     } else {
                         let (dot, _) = ui.allocate_exact_size(egui::vec2(10.0, 14.0), egui::Sense::hover());
                         ui.painter().circle_filled(dot.center(), 4.0, if s.state == StepState::Failed { BAD } else { GOOD });
@@ -565,7 +569,7 @@ impl WorkspaceApp {
     /// Something said, rendered. Links to files of the project show them in Explorer.
     fn chat_markdown(&mut self, ui: &mut egui::Ui, text: &str, log: &str) {
         let blocks = crate::markdown::parse(text);
-        let (_, clicks) = self.with_md(log, |md| crate::markdown::show(ui, &blocks, md));
+        let (_, clicks) = self.with_md(log, false, |md| crate::markdown::show(ui, &blocks, md));
         let mut rest = Vec::new();
         for c in clicks {
             match &c {

@@ -278,6 +278,7 @@ pub struct WorkspaceApp {
     pub editing: Option<Editing>,
     pub drag: Option<Drag>,
     pub textures: TextureCache,
+    pub videos: crate::videos::Videos,
     /// An image that's open large.
     #[cfg(not(target_arch = "wasm32"))]
     pub preview: Option<crate::previews::Preview>,
@@ -394,6 +395,7 @@ impl WorkspaceApp {
             editing: None,
             drag: None,
             textures: TextureCache::default(),
+            videos: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             preview: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -1732,8 +1734,13 @@ impl WorkspaceApp {
     fn watch_disk(&mut self, ctx: &egui::Context) {
         if let Some(w) = &self.watcher {
             let changes = w.take();
-            if changes.structure || !changes.paths.is_empty() {
-                self.sync_from_disk(changes.structure, Some(&changes.paths));
+            if changes.lost {
+                self.sync_from_disk(true, None);
+            } else if !changes.paths.is_empty() {
+                // Saving looks like renaming. Reading the whole vault's folders again takes a
+                // while, so only when something really came or went.
+                let moved = changes.structure && changes.paths.iter().any(|p| self.storage.exists(p) != self.vault.contains(p));
+                self.sync_from_disk(moved, Some(&changes.paths));
             }
             return;
         }
@@ -1766,6 +1773,7 @@ impl WorkspaceApp {
         match changed {
             Some(paths) => {
                 for p in paths {
+                    self.vault.links_changed(p);
                     self.notes.forget(p);
                     self.textures.forget(p);
                 }
@@ -1832,9 +1840,10 @@ impl eframe::App for WorkspaceApp {
         self.poll_claude(ctx);
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.frame += 1;
         self.textures.begin_frame();
+        self.videos.begin_frame();
         let ctx = ui.ctx().clone();
 
         self.keep_look(&ctx);
@@ -1888,17 +1897,25 @@ impl eframe::App for WorkspaceApp {
         #[cfg(not(target_arch = "wasm32"))]
         self.show_preview(&ctx);
         self.apply_actions(&ctx);
+        let on = self.view.path().unwrap_or_default().to_owned();
+        if let Err(e) = self.videos.place(&ctx, frame, &on) {
+            self.notify(e);
+        }
         self.housekeeping(&ctx);
         self.was_typing = ctx.egui_wants_keyboard_input();
     }
 
     fn on_exit(&mut self) {
+        self.videos.stop(); // while there's still a window
         self.flush();
     }
 }
 
 /// How big a card a piece of text needs: ~34 characters per line at the default width.
 fn card_size(text: &str) -> V2 {
+    if crate::videos::Video::of_text(text).is_some() {
+        return V2::new(crate::videos::CARD[0], crate::videos::CARD[1]);
+    }
     let lines: usize = text.trim().lines().map(|l| l.chars().count() / 34 + 1).sum::<usize>().max(1);
     V2::new(300.0, (40.0 + lines as f64 * 24.0).clamp(80.0, 900.0))
 }

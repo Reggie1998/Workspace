@@ -11,7 +11,7 @@
 //! quick switcher) and loads boards lazily. It never touches `.obsidian/`, and it
 //! moves Unity `.meta` sidecars along when files are renamed or deleted.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::{Deserialize, Serialize};
 
@@ -102,6 +102,8 @@ pub struct Vault {
     next_board: u64,
     /// Outgoing links of every note (resolved paths), built on first use.
     links: Option<HashMap<String, Vec<String>>>,
+    /// Notes that changed on disk since `links` was made.
+    stale_links: BTreeSet<String>,
     /// Shared with Obsidian (`.obsidian/bookmarks.json`).
     pub bookmarks: crate::bookmarks::Bookmarks,
 }
@@ -131,6 +133,7 @@ impl Vault {
             broken: HashMap::new(),
             next_board: 1,
             links: None,
+            stale_links: BTreeSet::new(),
             bookmarks: crate::bookmarks::Bookmarks::load(storage),
         };
         v.rescan(storage);
@@ -184,6 +187,7 @@ impl Vault {
             }
         }
         self.links = None;
+        self.stale_links.clear();
     }
 
     // ------------------------------------------------------------ index
@@ -426,7 +430,7 @@ impl Vault {
         if !self.files.contains_key(path) {
             self.rescan(storage);
         } else if let Some(links) = &mut self.links {
-            let out = outgoing(self.files.keys(), &self.names, path, text);
+            let out = outgoing(|p| self.files.contains_key(p), &self.names, path, text);
             links.insert(path.to_owned(), out);
         }
         Ok(())
@@ -697,6 +701,16 @@ impl Vault {
 
     fn ensure_links(&mut self, storage: &dyn Storage) {
         if self.links.is_some() {
+            for path in std::mem::take(&mut self.stale_links) {
+                let text = self.read_text(&path, storage);
+                let out = text.map(|t| outgoing(|p| self.files.contains_key(p), &self.names, &path, &t));
+                if let Some(links) = &mut self.links {
+                    match out {
+                        Some(out) => links.insert(path, out),
+                        None => links.remove(&path),
+                    };
+                }
+            }
             return;
         }
         let mut map = HashMap::new();
@@ -705,10 +719,17 @@ impl Vault {
                 continue;
             }
             if let Some(text) = self.read_text(path, storage) {
-                map.insert(path.clone(), outgoing(self.files.keys(), &self.names, path, &text));
+                map.insert(path.clone(), outgoing(|p| self.files.contains_key(p), &self.names, path, &text));
             }
         }
         self.links = Some(map);
+    }
+
+    /// A file was changed by another program: look at its links again when they're needed.
+    pub fn links_changed(&mut self, path: &str) {
+        if self.links.is_some() && self.files.get(path) == Some(&FileKind::Note) {
+            self.stale_links.insert(path.to_owned());
+        }
     }
 
     /// Notes linking to `path`, with how many links each has.
@@ -732,13 +753,12 @@ impl Vault {
 
 /// Resolved targets of the links in one note (standalone so it can run while
 /// `self.links` is borrowed).
-fn outgoing<'a>(
-    files: impl Iterator<Item = &'a String>,
+fn outgoing(
+    exists: impl Fn(&str) -> bool,
     names: &HashMap<String, Vec<String>>,
     from: &str,
     text: &str,
 ) -> Vec<String> {
-    let files: HashSet<&String> = files.collect();
     let from_dir = parent(from);
     find_wikilinks(text)
         .into_iter()
@@ -748,7 +768,7 @@ fn outgoing<'a>(
                 return None;
             }
             for cand in [t.to_owned(), format!("{t}.md")] {
-                if files.contains(&cand) {
+                if exists(&cand) {
                     return Some(cand);
                 }
             }

@@ -185,7 +185,7 @@ fn agents(ui: &mut egui::Ui, cat: &Catalog, info: &Info) {
     for h in info.helpers.iter().rev().take(12) {
         ui.horizontal(|ui| {
             if h.state == StepState::Running {
-                ui.add(egui::Spinner::new().size(10.0).color(Status::Running.color()));
+                crate::theme::busy(ui, 10.0, Status::Running.color());
             } else {
                 let (dot, _) = ui.allocate_exact_size(egui::vec2(10.0, 12.0), egui::Sense::hover());
                 ui.painter().circle_filled(dot.center(), 3.0, if h.state == StepState::Failed { BAD } else { GOOD });

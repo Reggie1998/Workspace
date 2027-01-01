@@ -393,7 +393,8 @@ impl WorkspaceApp {
     }
 
     /// Draw markdown that belongs to the file `from` (links resolve from there).
-    pub fn with_md<R>(&mut self, from: &str, f: impl FnOnce(&mut MdCtx<'_>) -> R) -> (R, Vec<MdClick>) {
+    /// `videos`: links to videos are shown as videos.
+    pub fn with_md<R>(&mut self, from: &str, videos: bool, f: impl FnOnce(&mut MdCtx<'_>) -> R) -> (R, Vec<MdClick>) {
         let vault = &self.vault;
         let storage = &*self.storage;
         let resolve = |t: &str| vault.resolve(t, from);
@@ -403,6 +404,7 @@ impl WorkspaceApp {
             resolve: &resolve,
             load_text: &load_text,
             textures: &mut self.textures,
+            videos: videos.then_some(&mut self.videos),
             storage,
             frame: self.frame,
             clicks: &mut clicks,
@@ -423,6 +425,8 @@ impl WorkspaceApp {
         for c in clicks {
             match c {
                 MdClick::Wiki { target } => self.actions.push(Action::FollowLink { target, from: from.to_owned() }),
+                MdClick::Video { key, video } => self.videos.play(ctx, key, video, self.view.path().unwrap_or_default().to_owned()),
+                MdClick::StopVideo => self.videos.stop(),
                 MdClick::Url(url) => ctx.open_url(egui::OpenUrl::new_tab(url)),
                 MdClick::ToggleTask(offset) => toggle = Some(offset),
                 MdClick::Image { path, open } => {
@@ -547,7 +551,7 @@ impl WorkspaceApp {
         let mut changed = false;
         let mut editor_rect = None;
 
-        let (_, clicks) = self.with_md(&from, |md| {
+        let (_, clicks) = self.with_md(&from, true, |md| {
             md.tasks_clickable = true;
             md.scroll_to = scroll_to;
             match &mut edit {

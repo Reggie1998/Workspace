@@ -15,8 +15,10 @@ use notify::{EventKind, RecursiveMode, Watcher, event::ModifyKind};
 pub struct Changes {
     /// Vault paths ('/'-separated) that changed.
     pub paths: BTreeSet<String>,
-    /// Something was created, deleted or renamed: the file tree needs a rescan.
+    /// Something may have been created, deleted or renamed. (Saving counts as renaming.)
     pub structure: bool,
+    /// Changes were missed: everything needs another look.
+    pub lost: bool,
 }
 
 pub struct DiskWatcher {
@@ -26,8 +28,8 @@ pub struct DiskWatcher {
 
 /// The vault path for an absolute path, or `None` for files the vault ignores
 /// (anything under a dot-folder or dot-file, such as `.workspace`, `.obsidian`,
-/// `.trash` and our own `.name.tmp` files written during a save), except the
-/// bookmarks file it shares with Obsidian.
+/// `.trash` and our own `.name.tmp` files written during a save; Unity's `.meta` files),
+/// except the bookmarks file it shares with Obsidian.
 fn vault_path(root: &Path, p: &Path) -> Option<String> {
     let rel = p.strip_prefix(root).ok()?;
     let parts: Vec<String> = rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
@@ -35,7 +37,7 @@ fn vault_path(root: &Path, p: &Path) -> Option<String> {
     if path == board_core::bookmarks::BOOKMARKS_FILE {
         return Some(path);
     }
-    (!parts.is_empty() && !parts.iter().any(|s| s.starts_with('.'))).then_some(path)
+    (!parts.is_empty() && !path.ends_with(".meta") && !parts.iter().any(|s| s.starts_with('.'))).then_some(path)
 }
 
 impl DiskWatcher {
@@ -54,14 +56,12 @@ impl DiskWatcher {
                 EventKind::Create(_) | EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_)) | EventKind::Any
             );
             let mut c = sink.lock().unwrap();
-            let before = c.paths.len();
-            for p in &event.paths {
-                if let Some(v) = vault_path(&base, p) {
-                    c.paths.insert(v);
-                }
-            }
-            if c.paths.len() > before || structure {
+            let paths: Vec<String> = event.paths.iter().filter_map(|p| vault_path(&base, p)).collect();
+            // (Without any paths, it lost track of what changed.)
+            if !paths.is_empty() || event.paths.is_empty() || event.need_rescan() {
+                c.lost |= event.paths.is_empty() || event.need_rescan();
                 c.structure |= structure;
+                c.paths.extend(paths);
                 drop(c);
                 ctx.request_repaint();
             }
@@ -91,6 +91,7 @@ mod tests {
         assert_eq!(vault_path(root, Path::new("C:/v/Design/A.md")).as_deref(), Some("Design/A.md"));
         assert_eq!(vault_path(root, Path::new("C:/v/.workspace/state.json")), None);
         assert_eq!(vault_path(root, Path::new("C:/v/Design/.A.md.tmp")), None);
+        assert_eq!(vault_path(root, Path::new("C:/v/Design/A.md.meta")), None);
         assert_eq!(vault_path(root, Path::new("C:/other/A.md")), None);
         assert_eq!(vault_path(root, Path::new("C:/v/.obsidian/bookmarks.json")).as_deref(), Some(".obsidian/bookmarks.json"));
         assert_eq!(vault_path(root, Path::new("C:/v/.obsidian/workspace.json")), None);

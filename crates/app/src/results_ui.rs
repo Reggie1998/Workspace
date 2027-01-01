@@ -291,7 +291,7 @@ impl WorkspaceApp {
         }
         let from = self.results.as_ref().map(|p| p.file.clone()).unwrap_or_default();
         let blocks: Vec<Block> = markdown::parse(text).into_iter().map(results::with_change).collect();
-        let (r, clicks) = self.with_md(&from, |md| {
+        let (r, clicks) = self.with_md(&from, false, |md| {
             ui.scope(|ui| {
                 ui.set_width(ui.available_width());
                 if blocks.is_empty() {

@@ -196,6 +196,7 @@ pub struct DrawCtx<'a> {
     pub ctx: &'a egui::Context,
     pub painter: &'a Painter,
     pub textures: &'a mut TextureCache,
+    pub videos: &'a mut crate::videos::Videos,
     pub storage: &'a dyn Storage,
     pub notes: &'a NoteCache,
     /// Text shown in place of some notes: live Claude task cards.
@@ -335,6 +336,9 @@ fn caption(text_cache: &mut TextCache, painter: &Painter, sr: egui::Rect, text: 
 
 fn draw_widget(dc: &mut DrawCtx<'_>, painter: &Painter, w: &Widget, sr: egui::Rect, scale: f64, editing: bool) {
     let painter = painter.with_clip_rect(painter.clip_rect().intersect(sr.expand(40.0)));
+    if !editing && let Some(v) = crate::videos::Video::of_widget(&w.kind) {
+        return draw_video(dc, &painter, w, &v, sr, scale);
+    }
     match &w.kind {
         WidgetKind::Card { text } => {
             card_frame(&painter, w, sr, scale);
@@ -436,6 +440,57 @@ fn draw_image(dc: &mut DrawCtx<'_>, painter: &Painter, path: &str, sr: egui::Rec
             painter.rect_filled(sr, 2.0, Color32::from_rgb(40, 44, 52));
         }
     }
+}
+
+/// A link to a video: its picture, title and a button to play it (pressed in
+/// `WorkspaceApp::board_videos`), or while it plays a bar with room for it below.
+fn draw_video(dc: &mut DrawCtx<'_>, painter: &Painter, w: &Widget, v: &crate::videos::Video, sr: egui::Rect, scale: f64) {
+    use crate::videos;
+    card_frame(painter, w, sr, scale);
+    let title = dc.videos.about(dc.ctx, &v.id).title.clone();
+    let title = if title.is_empty() { "YouTube video" } else { &title };
+    let tex = if sr.width() >= 24.0 { dc.videos.picture(dc.ctx, dc.textures, &v.id, dc.frame) } else { None };
+    let ink = Color32::from_gray(232);
+    if dc.videos.is_playing(videos::key(("widget", w.id.0))) {
+        let (bar, body) = video_parts(sr);
+        videos::paint_picture(painter, body, tex, CornerRadius::ZERO);
+        if let Some(t) = dc.text.line(painter, title, 14.0, ink) {
+            let room = egui::Rect::from_min_max(bar.min, pos2(bar.max.x - 2.0 * bar.height(), bar.max.y));
+            t.paint(painter, pos2(bar.min.x + 10.0, bar.center().y - t.size().y * 0.5), room, ink);
+        }
+        return;
+    }
+    let l = videos::layout(sr.shrink(1.0));
+    let r = radius(scale);
+    let round = if l.flat { CornerRadius { ne: 0, se: 0, ..r } } else { r };
+    videos::paint_picture(painter, l.picture, tex, round);
+    let pad = (10.0 * scale) as f32;
+    if let Some(px) = font_px(CARD_TEXT * scale) {
+        if l.flat {
+            let room = egui::Rect::from_min_max(pos2(l.picture.max.x + pad, sr.min.y + 1.0), sr.max - vec2(pad, 1.0));
+            let wide = (f64::from(room.width()) / scale) as f32;
+            if wide > 30.0 && let Some(t) = dc.text.wrapped(painter, title, CARD_TEXT as f32, wide, px, ink) {
+                let y = (sr.center().y - t.size().y * 0.5).max(room.min.y + pad * 0.5);
+                t.paint(painter, pos2(room.min.x, y), room, ink);
+            }
+        } else if let Some(t) = dc.text.line(painter, title, px, ink) {
+            let strip = egui::Rect::from_min_size(l.picture.min, vec2(l.picture.width(), t.size().y + pad));
+            painter.rect_filled(strip, CornerRadius { sw: 0, se: 0, ..r }, Color32::from_black_alpha(185));
+            let room = strip.shrink2(vec2(pad, 0.0));
+            t.paint(painter, pos2(room.min.x, strip.center().y - t.size().y * 0.5), room, ink);
+        }
+    }
+    if sr.width() >= 40.0 {
+        videos::paint_button(painter, l.button(), false);
+    }
+}
+
+/// A playing video's widget: the bar on top, to move it by, and where the video goes. (A
+/// bit of the edge is left to resize it by.)
+pub fn video_parts(sr: egui::Rect) -> (egui::Rect, egui::Rect) {
+    let y = (sr.min.y + crate::videos::BAR).min(sr.max.y);
+    let bar = egui::Rect::from_min_max(sr.min, pos2(sr.max.x, y));
+    (bar, egui::Rect::from_min_max(pos2(sr.min.x + 6.0, y), (sr.max - vec2(6.0, 6.0)).max(pos2(sr.min.x + 6.0, y))))
 }
 
 #[allow(clippy::too_many_arguments)]
