@@ -4,6 +4,7 @@ use board_core::{Storage, WidgetKind};
 use eframe::egui::{self, Event, Key, Modifiers, PointerButton, Pos2, pos2, vec2};
 use egui_kittest::{Harness, kittest::Queryable};
 
+use crate::claude_info::Mode;
 use crate::app::{Action, AppConfig, CanvasItem, Stage, TaskSeed, View, WorkspaceApp};
 use crate::results::Part;
 use crate::storage::NativeStorage;
@@ -268,10 +269,11 @@ fn tasks_are_added_dragged_and_opened() {
     // Below the other one in the same column, then to another.
     let (one, two) = (b.at("One"), b.at("Two"));
     assert!(two.y < one.y);
-    b.drag(two, one + vec2(0.0, 30.0));
+    b.drag(two, one + vec2(0.0, 120.0));
     assert!(b.card("Two").order > b.card("One").order);
     let doing = b.at("Doing");
-    b.drag(one + vec2(0.0, -40.0), doing + vec2(60.0, 200.0));
+    let one = b.at("One");
+    b.drag(one, doing + vec2(60.0, 200.0));
     assert_eq!(b.card("One").stage, Stage::Doing, "{:?}", b.app().task_cards());
     b.click("One");
     assert_eq!(b.app().view, View::Task("_tasks/One.md".into()));
@@ -345,7 +347,255 @@ fn issues_become_tasks_and_follow_edits() {
     assert!(b.app().task_cards().is_empty());
 }
 
-const LOG: &str = "---\nclaude-task: true\nstatus: done\nsession: abc\nproject: E:/Game\nseconds: 95\ncreated: 2026-12-30 10:00 UTC\n---\n# Trees\n\n## Prompt\nTrees\n\n## Steps\n- Read `Assets/Tree.cs`\n- Edit `Assets/Tree.cs`\n\n## Result\nThe trees are now drawn with **one** material.\n\n- Draw calls went from 2,140 to 310\n- Nothing else changed\n\n## Changed files\n- `Assets/Tree.cs`\n";
+fn wait_for(b: &mut Bench, done: impl Fn(&WorkspaceApp) -> bool) {
+    let start = std::time::Instant::now();
+    while !done(b.app()) {
+        assert!(start.elapsed().as_secs() < 60, "timed out");
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        b.steps(1);
+    }
+    b.steps(2);
+}
+
+#[test]
+fn priorities_and_parts_on_the_board_of_tasks() {
+    let mut b = Bench::new(&[("_tasks/Armor.md", "---\ntask: true\norder: 1\n---\n# Armor\n"), ("_tasks/Boots.md", "---\ntask: true\norder: 2\n---\n# Boots\n\nThey **squeak**.\n"), ("_tasks/Cape.md", "---\ntask: true\norder: 3\n---\n# Cape\n")]);
+    b.act(Action::ShowTasks);
+    b.h.get_by_label("They squeak.");
+
+    // Onto another: under it.
+    let (cape, armor) = (b.at("Cape"), b.at("Armor"));
+    let middle = armor + vec2(0.0, 16.0);
+    b.drag(cape, middle);
+    assert_eq!(b.card("Cape").parent.as_deref(), Some("_tasks/Armor.md"));
+    b.h.get_by_label("0/1 parts done");
+    assert!(b.at("Cape").y > b.at("Armor").y && b.at("Cape").y < b.at("Boots").y && b.at("Cape").x > b.at("Armor").x);
+    // Not the other way around as well.
+    b.act(Action::Nest { path: "_tasks/Armor.md".into(), parent: Some("_tasks/Cape.md".into()), stage: Stage::Todo, order: None });
+    assert_eq!(b.card("Armor").parent, None);
+    // Below the last one: on its own again.
+    let (cape, boots) = (b.at("Cape"), b.at("Boots"));
+    b.drag(cape, boots + vec2(0.0, 120.0));
+    assert_eq!(b.card("Cape").parent, None);
+    assert!(b.at("Cape").y > b.at("Boots").y);
+
+    // The important one goes on top.
+    b.click("Priority of Cape");
+    b.click("1 · most important");
+    assert_eq!(b.card("Cape").priority, Some(1));
+    assert!(b.at("Cape").y < b.at("Armor").y);
+    assert!(b.text("_tasks/Cape.md").contains("priority: 1"));
+
+    // And a new one below it, with what's known from the start.
+    b.h.ctx.memory_mut(|m| m.request_focus(egui::Id::unique("new-task")));
+    b.steps(1);
+    b.write("Gloves");
+    b.click("2");
+    b.h.ctx.memory_mut(|m| m.request_focus(egui::Id::unique("new-task")));
+    b.steps(1);
+    b.key(Key::Enter);
+    let g = b.card("Gloves");
+    assert_eq!((g.priority, g.created.is_some()), (Some(2), true));
+    assert!(b.at("Cape").y < b.at("Gloves").y && b.at("Gloves").y < b.at("Armor").y);
+
+    // Parts can be added on the task's own page.
+    b.open("_tasks/Armor.md");
+    b.h.ctx.memory_mut(|m| m.request_focus(egui::Id::unique("new-part")));
+    b.steps(1);
+    b.write("Left sleeve");
+    b.key(Key::Enter);
+    assert_eq!(b.card("Left sleeve").parent.as_deref(), Some("_tasks/Armor.md"));
+}
+
+/// The whole way through the app, with the stand-in Claude: run a task, watch it, answer
+/// it, and let it split off another one.
+#[test]
+#[ignore = "starts processes: needs Python"]
+fn claude_chats_and_splits_off_a_task() {
+    use crate::claude::Status;
+    let fake = if cfg!(windows) { "fake_claude.cmd" } else { "fake_claude.sh" };
+    // SAFETY: every test that sets this sets it to the same thing.
+    unsafe { std::env::set_var("WORKSPACE_CLAUDE", std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("test-data").join(fake)) };
+    let mut b = Bench::new(&[("Home.md", "home")]);
+    b.app().config.claude.mode = Mode::Edits; // it asks before running things
+    b.act(Action::MakeTask(TaskSeed { title: "Big job".into(), body: "SPLIT it".into() }));
+    b.click("Run with Claude");
+    let log = b.card("Big job").claude.unwrap();
+    let wait = |b: &mut Bench, log: &str, want: Status| {
+        let start = std::time::Instant::now();
+        while b.app().claude.get(log).map(|t| t.status) != Some(want) {
+            assert!(start.elapsed().as_secs() < 30, "{want:?}: {:?}", b.app().claude.get(log).map(|t| (t.status, t.error.clone())));
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            b.steps(1);
+        }
+        b.steps(2);
+    };
+    wait(&mut b, &log, Status::NeedsYou);
+    b.h.get_by_label("Claude wants to run");
+    let part = b.card("A separate part");
+    assert_eq!(part.parent.as_deref(), Some("_tasks/Big job.md"));
+    let part_log = part.claude.expect("it was started");
+    assert_eq!(b.app().claude.get(&part_log).unwrap().status, Status::Queued, "same folder: after this one");
+    b.h.get_by_label("Parts");
+
+    // Write to it instead of pressing a button.
+    let id = crate::claude_ui::prompt_id(&log);
+    b.h.ctx.memory_mut(|m| m.request_focus(id));
+    b.steps(1);
+    b.write("no building today");
+    b.key(Key::Enter);
+    wait(&mut b, &log, Status::Done);
+    assert_eq!(b.card("Big job").stage, Stage::Review);
+    b.h.get_by_label_contains("I didn't build it.");
+
+    // It says so at the bottom, wherever you are.
+    b.open("Home.md");
+    wait(&mut b, &part_log, Status::NeedsYou);
+    b.h.get_by_label("\"A separate part\" needs you");
+    b.h.get_by_label("Run: echo build");
+    b.click("Answer");
+    assert_eq!(b.app().view, View::Task("_tasks/A separate part.md".into()));
+    assert!(b.h.query_by_label("Answer").is_none());
+    b.click("Switch to Auto");
+    wait(&mut b, &part_log, Status::Done);
+    b.h.get_by_label_contains("Everything passes.");
+    assert_eq!(b.app().claude.get(&part_log).unwrap().setup.mode, Mode::Auto);
+
+    // What the editors show is under the box.
+    wait_for(&mut b, |a| !a.claude.catalog.limits.is_empty() && a.claude.get(&part_log).unwrap().info.window > 0);
+    b.h.get_by_label("25%");
+    b.h.get_by_label("Opus 5.6 · High");
+    b.h.get_by_label("week 74%");
+    let id = crate::claude_ui::prompt_id(&part_log);
+    let to_box = |b: &mut Bench| {
+        b.h.ctx.memory_mut(|m| m.request_focus(id));
+        b.steps(1);
+    };
+    to_box(&mut b);
+    b.write("/mod");
+    b.key(Key::Enter);
+    b.click("Haiku 5.5");
+    wait_for(&mut b, |a| a.claude.get(&part_log).unwrap().info.model == "claude-haiku-5-5");
+    b.key(Key::Escape);
+    b.h.get_by_label("Haiku 5.5");
+    to_box(&mut b);
+    b.write("/comp");
+    b.key(Key::Tab);
+    assert_eq!(b.app().claude.get(&part_log).unwrap().draft, "/compact ", "it can be told what to keep");
+    b.app().claude.get_mut(&part_log).unwrap().draft.clear();
+    b.write("/usage");
+    b.key(Key::Enter);
+    b.h.get_by_label("50k of 200k");
+    b.key(Key::Escape);
+
+    // All of it is in the log, and comes back from there.
+    let text = b.text(&log);
+    let back = crate::claude::Task::from_note(&log, &text, b.dir.clone()).unwrap();
+    assert_eq!(back.rounds.len(), 2);
+    assert!(text.contains("- Make a task `A separate part`") && text.contains("## Reply\nno building today"), "{text}");
+}
+
+/// The same with the real Claude, on its cheapest model, to notice if what it sends changes.
+#[test]
+#[ignore = "uses your Claude account"]
+fn the_real_claude_works() {
+    use crate::claude::Status;
+    // SAFETY: run on its own, by name.
+    unsafe { std::env::set_var("ANTHROPIC_MODEL", "haiku") };
+    let mut b = Bench::new(&[("Home.md", "home")]);
+    b.app().config.claude = crate::claude_info::Setup { mode: Mode::Edits, ..Default::default() };
+    let body = "A test of the app; be brief, and don't look around.\n\n1. Add a task titled 'Second half' with the create_task tool (don't start it).\n2. Write hello.txt with the word hello.\n3. Run exactly this with Bash, and once that is done, run it once more: python -c \"open('made.txt','a').write('x')\"";
+    b.act(Action::MakeTask(TaskSeed { title: "Smoke test".into(), body: body.into() }));
+    b.click("Run with Claude");
+    let log = b.card("Smoke test").claude.unwrap();
+    let start = std::time::Instant::now();
+    let (mut streamed, mut asked) = (false, 0);
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        b.steps(1);
+        let t = b.app().claude.get(&log).unwrap();
+        streamed |= !t.live.is_empty();
+        match t.status {
+            Status::NeedsYou => {
+                asked += 1;
+                b.steps(2);
+                b.click("Allow all commands");
+            }
+            Status::Running => {}
+            s => {
+                assert_eq!(s, Status::Done, "{:?}", t.error);
+                break;
+            }
+        }
+        assert!(start.elapsed().as_secs() < 80, "{:#?}", b.app().claude.get(&log).unwrap().rounds);
+    }
+    let text = b.text(&log);
+    println!("asked {asked} times, streamed: {streamed}\n{text}");
+    assert_eq!(b.card("Second half").parent.as_deref(), Some("_tasks/Smoke test.md"));
+    assert!(b.dir.join("hello.txt").exists());
+    assert!(streamed);
+    assert_eq!(asked, 1, "the second time it may");
+    assert_eq!(std::fs::read_to_string(b.dir.join("made.txt")).unwrap(), "xx");
+}
+
+/// What's ticked off while Claude is at work counts right away.
+#[test]
+#[ignore = "runs the real Claude Code"]
+fn the_real_claude_hears_about_permissions() {
+    use crate::claude::Status;
+    // SAFETY: run on its own, by name.
+    unsafe { std::env::set_var("ANTHROPIC_MODEL", "haiku") };
+    let mut b = Bench::new(&[("Home.md", "home")]);
+    b.app().config.claude = crate::claude_info::Setup { mode: Mode::Edits, allow: vec![], ..Default::default() };
+    let body = "A test of the app; be brief, don't look around and record no results. Run exactly this with Bash: python -c \"open('made.txt','a').write('x')\"";
+    b.act(Action::MakeTask(TaskSeed { title: "Smoke test".into(), body: body.into() }));
+    b.click("Run with Claude");
+    let log = b.card("Smoke test").claude.unwrap();
+    let mut s = b.app().claude.get(&log).unwrap().setup.clone();
+    s.allow.push(crate::claude_info::COMMANDS.into());
+    b.app().claude.set_setup(&log, s);
+    wait_for(&mut b, |a| a.claude.get(&log).unwrap().status != Status::Running);
+    let t = b.app().claude.get(&log).unwrap();
+    assert_eq!((t.status, &t.asks), (Status::Done, &vec![]), "{:?}", t.error);
+    assert!(b.dir.join("made.txt").exists());
+}
+
+/// With the model you use, as not every one can do this.
+#[test]
+#[ignore = "runs the real Claude Code"]
+fn the_real_claude_goes_on_by_itself() {
+    use crate::claude::Status;
+    let mut b = Bench::new(&[("Home.md", "home")]);
+    let body = "A test of the app; be brief, don't look around and record no results. Run exactly this with Bash: python -c \"open('made.txt','a').write('x')\"";
+    b.act(Action::MakeTask(TaskSeed { title: "Smoke test".into(), body: body.into() }));
+    b.click("Run with Claude");
+    let log = b.card("Smoke test").claude.unwrap();
+    wait_for(&mut b, |a| a.claude.get(&log).unwrap().status != Status::Running);
+    let t = b.app().claude.get(&log).unwrap();
+    println!("{} · {:?} · {} of {}", t.info.model, t.setup.mode, t.info.context, t.info.window);
+    assert_eq!((t.status, t.setup.mode, &t.asks), (Status::Done, Mode::Auto, &vec![]), "{:?}", t.error);
+    assert!(b.dir.join("made.txt").exists());
+}
+
+#[test]
+fn split_off_tasks_dont_multiply() {
+    let mut b = Bench::new(&[]);
+    let task = |title: &str, parent: &str| {
+        format!("---\ntask: true\nstage: doing\nparent: \"[[_tasks/{parent}]]\"\nclaude: \"[[_claude/{title}]]\"\n---\n# {title}\n")
+    };
+    for (t, p) in [("B", "A"), ("C", "B")] {
+        b.app().storage.write(&format!("_tasks/{t}.md"), task(t, p).as_bytes()).unwrap();
+    }
+    b.app().storage.write("_tasks/A.md", b"---\ntask: true\nclaude: \"[[_claude/A]]\"\n---\n# A\n").unwrap();
+    let st = NativeStorage::new(b.dir.clone());
+    b.app().vault.rescan(&st);
+    for (title, allowed) in [("A", true), ("B", true), ("C", false)] {
+        let c = b.card(title);
+        assert_eq!(b.app().why_not_start(&c).is_none(), allowed, "{title}");
+    }
+}
+
+const LOG: &str = "---\nclaude-task: true\nstatus: done\nsession: abc\nproject: E:/Game\nseconds: 95\ncreated: 2026-12-30 10:00 UTC\n---\n# Trees\n\n## Prompt\nTrees\n\n## Steps\n- Say:\n  Let me see how the trees are drawn.\n\n  Each prefab has **its own** material, so nothing batches.\n- Read `Assets/Tree.cs`\n- Edit `Assets/Tree.cs`\n\n## Result\nThe trees are now drawn with **one** material.\n\n- Draw calls went from 2,140 to 310\n- Nothing else changed\n\n## Changed files\n- `Assets/Tree.cs`\n";
 const RESULTS: &str = "## Frame time\nForest scene, 60 s average.\n\n| Metric | Before | After |\n|---|---|---|\n| Frame time | 16.4 ms | 9.2 ms |\n| FPS | 61 | 109 |\n| Memory | 812 MB | 840 MB |\n\n## Forest at noon\n### Before\n![[before.png]]\n\n### After\n![[after.png]]\n";
 
 /// Draws the main screens to images, to look at without a window.
@@ -361,8 +611,8 @@ fn draw_the_screens() {
         format!("---\ntask: true\nstage: {stage}\norder: {order}\n{more}---\n# {title}\n\n{body}\n")
     };
     let trees = task("Trees are slow to draw", "review", 1, "issue: 12\nclaude: \"[[_claude/Trees]]\"\nresults: _tasks/results/Trees\n", "Each tree has its own material. Share one.\n\n- [x] Measure\n- [ ] Check at night\n\nFrom [[Forest]]");
-    let t2 = task("Roll gets two charges", "todo", 1, "", "");
-    let t3 = task("The bear trap should root for two seconds and show a ring first", "todo", 2, "issue: 14\n", "- [ ] ring\n- [ ] root");
+    let t2 = task("Roll gets two charges", "todo", 1, "priority: 1\ncreated: 2026-12-20\n", "Archers should roll twice before the cooldown, so they can get out of a corner.");
+    let t3 = task("The bear trap should root for two seconds and show a ring first", "todo", 2, "priority: 2\nissue: 14\nparent: \"[[_tasks/Roll gets two charges]]\"\ncreated: 2026-12-29\n", "See [[Ideas|the ideas]]. ![[after.png]]\n\n- [ ] ring\n- [ ] root");
     let t4 = task("Dash trail", "doing", 1, "", "x");
     let t5 = task("Title screen", "done", 1, "issue: 3\n", "");
     let files = [
@@ -398,6 +648,65 @@ fn draw_the_screens() {
     b.h.event(Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, -620.0), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Unknown, modifiers: Modifiers::NONE });
     b.steps(30);
     shoot(&mut b, "task-results");
+    // A conversation in full swing.
+    {
+        use crate::claude::Task;
+        let log = "_claude/Trees.md";
+        let line = |t: &mut Task, v: serde_json::Value| {
+            t.handle(&v);
+        };
+        b.app().load_log(log);
+        let t = b.app().claude.get_mut(log).unwrap();
+        t.rounds.push(crate::claude::Round { prompt: "Can you check it at night too, and **build** it?".into(), ..Default::default() });
+        for (id, name, input) in [
+            ("1", "Edit", serde_json::json!({"file_path": "E:/Game/Assets/Tree.cs"})),
+            ("2", "mcp__workspace__create_task", serde_json::json!({"title": "Roll gets two charges"})),
+            ("3", "Grep", serde_json::json!({"pattern": "sharedMaterial"})),
+        ] {
+            line(t, serde_json::json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": id, "name": name, "input": input}]}}));
+        }
+        line(t, serde_json::json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "1", "content": "ok"}]}, "tool_use_result": {"structuredPatch": [
+            {"newStart": 41, "lines": [" void OnEnable()", " {", "-    rend.material = new Material(source);", "+    rend.sharedMaterial = forest;", " }"]}]}}));
+        for id in ["2", "3"] {
+            line(t, serde_json::json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": id, "content": "ok"}]}}));
+        }
+        line(t, serde_json::json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "Night uses the same material, so that's fine. Now the build:"}]}}));
+        line(t, serde_json::json!({"type": "control_request", "request_id": "9", "request": {"subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "dotnet build Game.sln"}}}));
+        line(t, serde_json::json!({"type": "control_request", "request_id": "10", "request": {"subtype": "can_use_tool", "tool_name": "mcp__blender__execute_blender_code", "input": {"code": "bpy.ops.mesh.primitive_cube_add()"}}}));
+        for (id, kind, about) in [("h1", "Explore", "Find every tree prefab"), ("h2", "general-purpose", "Measure the frame time")] {
+            line(t, serde_json::json!({"type": "system", "subtype": "task_started", "task_id": id, "task_type": "local_agent", "subagent_type": kind, "description": about}));
+        }
+        line(t, serde_json::json!({"type": "system", "subtype": "task_progress", "task_id": "h1", "description": "Reading Tree.cs", "usage": {"total_tokens": 23500}}));
+        line(t, serde_json::json!({"type": "system", "subtype": "task_notification", "task_id": "h2", "status": "completed"}));
+        t.setup.mode = Mode::Edits;
+        t.info = crate::claude_info::Info { model: "claude-opus-5-6".into(), context: 145_000, window: 200_000, cost: 1.83, parts: vec![("System tools".into(), 32_400), ("Messages".into(), 112_600)], ..std::mem::take(&mut t.info) };
+        let c = &mut b.app().claude.catalog;
+        let model = |value: &str, name: &str, about: &str| crate::claude_info::Model { value: value.into(), id: format!("claude-{}", name.to_lowercase().replace([' ', '.'], "-")), name: name.into(), about: about.into(), efforts: ["low", "medium", "high", "max"].map(String::from).to_vec() };
+        c.models = vec![model("default", "Default (recommended)", "Opus 5.6, for complex work"), model("opus", "Opus 5.6", "For complex work"), model("sonnet", "Sonnet 5.6", "For everyday work"), model("haiku", "Haiku 5.5", "Fastest")];
+        (c.model, c.effort) = ("claude-opus-5-6".into(), "high".into());
+        c.servers = vec![("blender".into(), true), ("cascadeur".into(), false)];
+        c.agents = vec![("Explore".into(), String::new()), ("Plan".into(), String::new())];
+        c.limits = [("5 hours", 16.0, "18:50"), ("Week", 74.0, "Tue 03:00")].map(|(n, p, r)| crate::claude_info::Limit { name: n.into(), percent: p, resets: r.into() }).to_vec();
+        c.commands = ["compact", "code-review", "context", "security-review"].map(|n| crate::claude_info::Command { name: n.into(), about: "What it does, in a line".into(), hint: String::new() }).to_vec();
+        std::fs::create_dir_all(b.dir.join("ProjectSettings")).unwrap();
+    }
+    b.act(Action::ShowTasks);
+    let ctx = b.h.ctx.clone();
+    b.app().alert(&ctx, "_tasks/Trees are slow to draw.md", "_claude/Trees.md", "Trees are slow to draw", crate::claude::Status::NeedsYou);
+    shoot(&mut b, "alert");
+    b.open("_tasks/Trees are slow to draw.md");
+    shoot(&mut b, "chat-asks");
+    for m in ["usage", "agents", "model", "mode"] {
+        egui::Popup::open_id(&b.h.ctx, egui::Id::unique(("chat-menu", "_claude/Trees.md", m)));
+        shoot(&mut b, &format!("menu-{m}"));
+        b.key(Key::Escape);
+    }
+    b.app().claude.get_mut("_claude/Trees.md").unwrap().draft = "/co".into();
+    shoot(&mut b, "chat-commands");
+    b.app().claude.get_mut("_claude/Trees.md").unwrap().draft.clear();
+    b.app().update_ready.store(true, std::sync::atomic::Ordering::Relaxed);
+    b.act(Action::ShowTasks);
+    shoot(&mut b, "tasks-running");
     b.act(Action::MakeTask(TaskSeed::default()));
     shoot(&mut b, "task-new");
     b.open("Board.canvas");

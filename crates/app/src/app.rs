@@ -178,7 +178,10 @@ pub enum Action {
     /// A new task about an item on the board.
     TaskFrom(WidgetId),
     /// A new task by name, at the top of its stage.
-    AddTask(String),
+    AddTask { title: String, priority: Option<u8>, parent: Option<String> },
+    SetPriority(String, Option<u8>),
+    /// Put a task under another, or on its own.
+    Nest { path: String, parent: Option<String>, stage: Stage, order: Option<f64> },
     MoveTask { path: String, stage: Stage, order: Option<f64> },
     /// Name a task's file after its title.
     FitTaskName(String),
@@ -189,6 +192,9 @@ pub enum Action {
     Github(crate::github_ui::GhCmd),
     #[cfg(not(target_arch = "wasm32"))]
     Claude { path: String, cmd: crate::claude_ui::ClaudeCmd },
+    /// Close, and start the new version.
+    #[cfg(not(target_arch = "wasm32"))]
+    Update,
     /// Copy a reference to an item (`None`: to what's on screen), to paste into a task.
     #[cfg(not(target_arch = "wasm32"))]
     CopyClaudeRef(Option<WidgetId>),
@@ -215,6 +221,10 @@ pub struct AppConfig {
     /// Alignment guides and grid snapping while moving and resizing.
     #[serde(default)]
     pub snap: crate::snap::SnapSettings,
+    /// How the last task was handed to Claude; the next one starts from that.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[serde(default)]
+    pub claude: crate::claude_info::Setup,
 }
 
 fn default_text_font() -> String {
@@ -233,6 +243,8 @@ impl Default for AppConfig {
             text_font: default_text_font(),
             code_font: default_code_font(),
             snap: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            claude: Default::default(),
         }
     }
 }
@@ -280,6 +292,9 @@ pub struct WorkspaceApp {
     pub cards: crate::tasks::CardCache,
     /// The name being typed for a new task.
     pub new_task: String,
+    pub new_priority: Option<u8>,
+    /// A task being added under the open one.
+    pub new_part: String,
     /// The open task's before and after.
     pub results: Option<crate::results_ui::ResultsPage>,
     /// Where its sides are on screen, to paste and drop images on.
@@ -304,6 +319,14 @@ pub struct WorkspaceApp {
     pub claude: crate::claude::Tasks,
     #[cfg(not(target_arch = "wasm32"))]
     pub claude_opts: crate::claude_ui::RunOptions,
+    /// A task's side panel shows its details, not the conversation.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub task_details: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub alerts: crate::alerts::Alerts,
+    /// There's a newer version of the app's program file.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub update_ready: Arc<std::sync::atomic::AtomicBool>,
     /// How each run was last seen, to notice it finishing.
     #[cfg(not(target_arch = "wasm32"))]
     pub claude_seen: std::collections::HashMap<String, crate::claude::Status>,
@@ -357,6 +380,8 @@ impl WorkspaceApp {
             last_doc: View::Empty,
             cards: Default::default(),
             new_task: String::new(),
+            new_priority: None,
+            new_part: String::new(),
             results: None,
             result_zones: Vec::new(),
             media_pos: None,
@@ -382,6 +407,12 @@ impl WorkspaceApp {
             #[cfg(not(target_arch = "wasm32"))]
             claude_opts: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
+            task_details: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            update_ready: Arc::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            alerts: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
             claude_seen: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             gh: Default::default(),
@@ -391,7 +422,10 @@ impl WorkspaceApp {
             web_hooks,
         };
         #[cfg(not(target_arch = "wasm32"))]
-        app.watch_vault();
+        {
+            app.watch_vault();
+            app.meet_claude();
+        }
         app.start();
         app
     }
@@ -613,6 +647,18 @@ impl WorkspaceApp {
         }
     }
 
+    /// Show a file in the file manager, off the UI thread.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn reveal_on_disk(&self, full: std::path::PathBuf) {
+        let (out, ctx) = (self.outbox.clone(), self.egui_ctx.clone());
+        std::thread::spawn(move || {
+            if let Some(msg) = crate::shell::reveal(&full) {
+                out.lock().unwrap_or_else(|e| e.into_inner()).push(msg);
+                ctx.request_repaint();
+            }
+        });
+    }
+
     fn follow_link(&mut self, target: &str, from: &str) {
         let (file, heading) = match target.split_once('#') {
             Some((f, h)) => (f, Some(h.to_owned())),
@@ -722,7 +768,7 @@ impl WorkspaceApp {
         self.storage = Box::new(storage);
         self.vault = Vault::open(&*self.storage);
         self.claude = crate::claude::Tasks::new(self.egui_ctx.clone(), std::path::PathBuf::from(path));
-        self.claude_seen.clear();
+        self.meet_claude();
         self.gh = Default::default();
         self.cards = Default::default();
         self.recent_boards.clear();
@@ -1265,9 +1311,18 @@ impl WorkspaceApp {
                 Action::ShowDocs => self.show_docs(),
                 Action::MakeTask(seed) => self.make_task(&seed),
                 Action::TaskFrom(id) => self.task_from_widget(id),
-                Action::AddTask(title) => {
-                    self.create_task(&TaskSeed { title, body: String::new() });
+                Action::AddTask { title, priority, parent } => {
+                    if let Some(p) = self.create_task(&TaskSeed { title, body: String::new() }) {
+                        if priority.is_some() {
+                            self.set_priority(&p, priority);
+                        }
+                        if parent.is_some() {
+                            self.nest_task(&p, parent, Stage::Todo, None);
+                        }
+                    }
                 }
+                Action::SetPriority(path, p) => self.set_priority(&path, p),
+                Action::Nest { path, parent, stage, order } => self.nest_task(&path, parent, stage, order),
                 Action::MoveTask { path, stage, order } => self.move_task(&path, stage, order),
                 Action::FitTaskName(p) => self.fit_task_name(&p),
                 #[cfg(not(target_arch = "wasm32"))]
@@ -1290,6 +1345,12 @@ impl WorkspaceApp {
                 }
                 #[cfg(not(target_arch = "wasm32"))]
                 Action::Claude { path, cmd } => self.claude_command(path, cmd),
+                #[cfg(not(target_arch = "wasm32"))]
+                Action::Update => {
+                    self.flush();
+                    crate::update::restart_after_close();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
                 #[cfg(not(target_arch = "wasm32"))]
                 Action::CopyClaudeRef(target) => self.copy_claude_ref(target),
                 #[cfg(not(target_arch = "wasm32"))]
@@ -1322,13 +1383,7 @@ impl WorkspaceApp {
                     #[cfg(not(target_arch = "wasm32"))]
                     {
                         self.flush(); // it may not be on disk yet
-                        let (full, out, ctx) = (self.full_path(&_p), self.outbox.clone(), ctx.clone());
-                        std::thread::spawn(move || {
-                            if let Some(msg) = crate::shell::reveal(&full) {
-                                out.lock().unwrap_or_else(|e| e.into_inner()).push(msg);
-                                ctx.request_repaint();
-                            }
-                        });
+                        self.reveal_on_disk(self.full_path(&_p));
                     }
                 }
                 Action::CopyPath(_p) => {
@@ -1537,7 +1592,8 @@ impl WorkspaceApp {
         if fwd {
             self.actions.push(Action::Forward);
         }
-        if ctx.egui_wants_keyboard_input() || self.dialog.is_some() || self.switcher.is_some() {
+        // (With a menu open, keys are for the menu.)
+        if ctx.egui_wants_keyboard_input() || self.dialog.is_some() || self.switcher.is_some() || egui::Popup::is_any_open(ctx) {
             return;
         }
         // egui has already taken the keyboard from a field Esc was pressed in.
@@ -1726,6 +1782,12 @@ impl WorkspaceApp {
 }
 
 impl eframe::App for WorkspaceApp {
+    /// Also while the window is minimised: Claude may be at work, or need the user.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_claude(ctx);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.frame += 1;
         self.textures.begin_frame();
@@ -1733,10 +1795,7 @@ impl eframe::App for WorkspaceApp {
 
         self.watch_disk(&ctx);
         #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.poll_claude(&ctx);
-            self.poll_github(&ctx);
-        }
+        self.poll_github(&ctx);
         self.handle_media(&ctx);
         self.shortcuts(&ctx);
 
@@ -1746,9 +1805,11 @@ impl eframe::App for WorkspaceApp {
             .show(ui, |ui| self.explorer(ui));
         // The kanban needs the width, and has nothing to inspect.
         if self.view != View::Tasks {
-            egui::Panel::right("inspector")
+            // A conversation needs more room than properties do.
+            let chat = cfg!(not(target_arch = "wasm32")) && matches!(self.view, View::Task(_));
+            egui::Panel::right(if chat { "conversation" } else { "inspector" })
                 .resizable(true)
-                .default_size(270.0)
+                .default_size(if chat { 460.0 } else { 270.0 })
                 .show(ui, |ui| self.inspector(ui));
         }
         egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
@@ -1775,6 +1836,8 @@ impl eframe::App for WorkspaceApp {
 
         self.dialogs(&ctx);
         self.quick_switcher(&ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.show_alerts(&ctx);
         self.apply_actions(&ctx);
         self.housekeeping(&ctx);
         self.was_typing = ctx.egui_wants_keyboard_input();

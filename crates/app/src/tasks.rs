@@ -7,6 +7,8 @@
 //! task: true
 //! stage: doing
 //! order: 3
+//! priority: 1
+//! parent: "[[_tasks/Another task]]"
 //! issue: 12
 //! ---
 //! # Title
@@ -215,6 +217,15 @@ pub struct Card {
     pub wants_issue: bool,
     /// The log of Claude's work on it (a vault path).
     pub claude: Option<String>,
+    /// The task it's under (or was split off from).
+    pub parent: Option<String>,
+    /// 1 (most important) to 3.
+    pub priority: Option<u8>,
+    /// How its description starts, as plain text.
+    pub about: String,
+    pub images: usize,
+    /// The day it was made, `2027-01-31`.
+    pub created: Option<String>,
     /// The folder with its before-and-afters.
     pub results: Option<String>,
     /// Ticked and all checklist items.
@@ -240,10 +251,61 @@ pub fn card(path: &str, text: &str) -> Card {
         issue: prop(text, "issue").and_then(|i| i.parse().ok()),
         wants_issue: prop(text, "issue") == Some("new"),
         claude: prop(text, "claude").map(linked_path),
+        parent: prop(text, "parent").map(linked_path),
+        priority: prop(text, "priority").and_then(|p| p.parse().ok()).filter(|p| (1..=3).contains(p)),
+        about: about(&body),
+        images: body.matches("![").count(),
+        created: prop(text, "created").map(str::to_owned),
         results: prop(text, "results").map(str::to_owned),
         checks,
         has_body: !body.is_empty(),
     }
+}
+
+/// The first line of a description that says something, without its markdown.
+fn about(body: &str) -> String {
+    let says = |l: &&str| {
+        let t = l.trim();
+        let t = t.trim_start_matches(['-', '*', '+', ' ']);
+        !t.is_empty() && !t.starts_with("![") && !t.starts_with("[ ]") && !t.starts_with("[x]") && !t.starts_with("```") && !t.starts_with("From [")
+    };
+    let line = body.lines().find(says).unwrap_or("").trim().trim_start_matches(['#', '-', '*', '+', '>', ' ']);
+    let mut out = String::new();
+    let mut rest = line;
+    while let Some(i) = rest.find('[') {
+        out += &rest[..i];
+        rest = &rest[i..];
+        // [[target|name]] or [name](url)
+        let (name, after) = if let Some(r) = rest.strip_prefix("[[") {
+            let Some((l, after)) = r.split_once("]]") else { break };
+            (l.rsplit_once('|').map_or_else(|| stem(l), |(_, n)| n), after)
+        } else if let Some((l, r)) = rest[1..].split_once("](") {
+            let Some((_, after)) = r.split_once(')') else { break };
+            (l, after)
+        } else {
+            break;
+        };
+        // (An image isn't something to read.)
+        if out.ends_with('!') {
+            out.pop();
+        } else {
+            out += name;
+        }
+        rest = after;
+    }
+    out += rest;
+    let out = out.replace(['*', '`'], "").trim_end().to_owned();
+    if out.chars().count() > 120 { format!("{}…", out.chars().take(119).collect::<String>().trim_end()) } else { out }
+}
+
+/// How long ago a day was: "today", "3d", "5w".
+pub fn age(created: &str, today: chrono::NaiveDate) -> Option<String> {
+    let days = (today - created.parse::<chrono::NaiveDate>().ok()?).num_days();
+    Some(match days {
+        ..=0 => "today".into(),
+        1..14 => format!("{days}d"),
+        _ => format!("{}w", days / 7),
+    })
 }
 
 /// `"[[_claude/Roll charges]]"`, as the log is linked so renames follow it, to its path.
@@ -252,7 +314,6 @@ fn linked_path(v: &str) -> String {
     if p.ends_with(".md") { p.to_owned() } else { format!("{p}.md") }
 }
 
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))] // only Claude needs it
 pub fn link_prop(path: &str) -> String {
     format!("\"{}\"", wikilink(path))
 }
@@ -276,6 +337,48 @@ impl CardCache {
     }
 }
 
+/// Where a card of this priority goes in a column: below the more important ones.
+pub fn slot(column: &[Card], priority: Option<u8>) -> usize {
+    let rank = |p: Option<u8>| p.unwrap_or(4);
+    column.iter().rposition(|c| rank(c.priority) < rank(priority)).map_or(0, |i| i + 1)
+}
+
+/// A column with every task right below the one it's under, and how deep it is. One
+/// whose parent isn't in the column stands by itself.
+pub fn nested(column: &[Card]) -> Vec<(Card, usize)> {
+    fn add(column: &[Card], of: Option<&str>, depth: usize, out: &mut Vec<(Card, usize)>) {
+        let here = |p: &str| column.iter().any(|c| c.path == p);
+        for c in column.iter().filter(|c| c.parent.as_deref().filter(|p| here(p)) == of) {
+            if !out.iter().any(|(o, _)| o.path == c.path) {
+                out.push((c.clone(), depth));
+                add(column, Some(&c.path), depth + 1, out);
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(column.len());
+    add(column, None, 0, &mut out);
+    // (Two that are under each other, made so by hand, would be lost.)
+    for c in column {
+        if !out.iter().any(|(o, _)| o.path == c.path) {
+            out.push((c.clone(), 0));
+        }
+    }
+    out
+}
+
+/// Whether `path` is `top`, or somewhere under it.
+pub fn is_under(cards: &[Card], path: &str, top: &str) -> bool {
+    let mut at = Some(path.to_owned());
+    for _ in 0..=cards.len() {
+        match at {
+            Some(p) if p == top => return true,
+            Some(p) => at = cards.iter().find(|c| c.path == p).and_then(|c| c.parent.clone()),
+            None => return false,
+        }
+    }
+    false
+}
+
 /// The `order` that puts a card at `index` of a column (sorted, without that card).
 pub fn order_at(column: &[Card], index: usize) -> f64 {
     let before = index.checked_sub(1).and_then(|i| column.get(i)).map(|c| c.order);
@@ -297,6 +400,8 @@ mod tests {
         let seed = TaskSeed { title: "Fix: the  dash".into(), body: "Too fast.\n\n- [x] a\n- [ ] b\n".into() };
         let text = new_text(&seed, Stage::Doing, 2.5);
         let c = card("_tasks/Fix the dash.md", &text);
+        let part = set_prop(&text, "parent", Some(&link_prop("_tasks/Big job.md")));
+        assert_eq!(card("_tasks/a.md", &part).parent.as_deref(), Some("_tasks/Big job.md"));
         assert_eq!((c.title.as_str(), c.stage, c.order, c.checks), ("Fix: the dash", Stage::Doing, 2.5, (1, 2)));
         assert_eq!(body(&text), "Too fast.\n\n- [x] a\n- [ ] b");
         let empty = new_text(&TaskSeed { title: "T".into(), body: String::new() }, Stage::Todo, 0.0);
@@ -345,6 +450,33 @@ mod tests {
         let col = [c(1.0), c(2.0)];
         assert_eq!([0, 1, 2].map(|i| order_at(&col, i)), [0.0, 1.5, 3.0]);
         assert_eq!(order_at(&[], 0), 0.0);
+    }
+
+    #[test]
+    fn important_ones_come_first_and_parts_below_their_whole() {
+        let c = |p: &str, prio, parent: Option<&str>| Card { path: p.into(), priority: prio, parent: parent.map(str::to_owned), ..Default::default() };
+        let col = [c("a", Some(1), None), c("b", Some(2), None), c("c", None, None)];
+        assert_eq!([Some(1), Some(2), Some(3), None].map(|p| slot(&col, p)), [0, 1, 2, 2]);
+        let col = [c("a", None, None), c("b1", None, Some("b")), c("b", None, None), c("b11", None, Some("b1")), c("x", None, Some("elsewhere"))];
+        let v: Vec<(String, usize)> = nested(&col).into_iter().map(|(c, d)| (c.path, d)).collect();
+        assert_eq!(v, [("a".into(), 0), ("b".into(), 0), ("b1".into(), 1), ("b11".into(), 2), ("x".into(), 0)]);
+        assert!(is_under(&col, "b11", "b") && !is_under(&col, "b", "b11"));
+        let circle = [c("a", None, Some("b")), c("b", None, Some("a"))];
+        assert_eq!(nested(&circle).len(), 2);
+        assert!(!is_under(&circle, "a", "z"));
+    }
+
+    #[test]
+    fn what_a_card_says_about_it() {
+        assert_eq!(about("![[shot.png]]\n\n- [ ] first\n\n**Too** fast in [[Combat/Dash|the dash]], see [this](http://x) and [[Ideas/Rolls]]"), "Too fast in the dash, see this and Rolls");
+        assert_eq!(about("From [[Forest]]"), "");
+        assert_eq!(about("Like this: ![[a.png]] ![b](c.png)"), "Like this:");
+        assert_eq!(about("arr[0] is off"), "arr[0] is off");
+        let day = |s: &str| s.parse().unwrap();
+        assert_eq!(age("2027-01-01", day("2027-01-01")).as_deref(), Some("today"));
+        assert_eq!(age("2026-12-29", day("2027-01-01")).as_deref(), Some("3d"));
+        assert_eq!(age("2026-11-01", day("2027-01-01")).as_deref(), Some("8w"));
+        assert_eq!(age("soon", day("2027-01-01")), None);
     }
 
     #[test]

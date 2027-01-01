@@ -32,6 +32,45 @@ fn column(cards: &[Card], stage: Stage) -> Vec<Card> {
     v
 }
 
+fn priority_color(p: Option<u8>) -> Color32 {
+    match p {
+        Some(1) => Color32::from_rgb(240, 120, 110),
+        Some(2) => Color32::from_rgb(240, 190, 90),
+        Some(_) => Color32::from_rgb(120, 170, 235),
+        None => Color32::from_gray(130),
+    }
+}
+
+/// A card's priority, in a small frame. Returns where it is.
+fn priority_mark(ui: &mut egui::Ui, p: Option<u8>) -> egui::Rect {
+    let color = priority_color(p);
+    let (r, _) = ui.allocate_exact_size(egui::vec2(18.0, 16.0), egui::Sense::hover());
+    let text = p.map_or("-".to_owned(), |p| p.to_string());
+    if p.is_some() {
+        ui.painter().rect_filled(r, 4.0, color.gamma_multiply(0.22));
+    } else {
+        ui.painter().rect_stroke(r, 4.0, egui::Stroke::new(1.0, Color32::from_gray(65)), egui::StrokeKind::Inside);
+    }
+    ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(11.5), color);
+    r
+}
+
+/// 1, 2, 3; clicking the one that's on takes it off.
+fn priority_choice(ui: &mut egui::Ui, p: &mut Option<u8>) {
+    ui.label(RichText::new("Priority").small().weak());
+    for n in 1..=3 {
+        let on = *p == Some(n);
+        let color = if on { priority_color(Some(n)) } else { Color32::from_gray(140) };
+        if ui.selectable_label(on, RichText::new(n.to_string()).color(color)).on_hover_text("1 is the most important").clicked() {
+            *p = (!on).then_some(n);
+        }
+    }
+}
+
+fn short_title(t: &str) -> String {
+    if t.chars().count() > 28 { format!("{}…", t.chars().take(27).collect::<String>().trim_end()) } else { t.to_owned() }
+}
+
 impl WorkspaceApp {
     /// Every task of the vault.
     pub fn task_cards(&mut self) -> Vec<Card> {
@@ -98,7 +137,8 @@ impl WorkspaceApp {
     /// A new task file, at the top of To do. Returns its path.
     pub fn create_task(&mut self, seed: &TaskSeed) -> Option<String> {
         let first = column(&self.task_cards(), Stage::Todo);
-        let mut text = tasks::new_text(seed, Stage::Todo, tasks::order_at(&first, 0));
+        let mut text = tasks::new_text(seed, Stage::Todo, tasks::order_at(&first, tasks::slot(&first, None)));
+        text = tasks::set_prop(&text, "created", Some(&chrono::Local::now().format("%Y-%m-%d").to_string()));
         if self.vault.state.github_issues && self.vault.state.github_new {
             text = tasks::set_prop(&text, "issue", Some("new"));
         }
@@ -152,11 +192,42 @@ impl WorkspaceApp {
         self.make_task(&seed);
     }
 
-    /// Put a task in a stage: at `order`, or on top.
+    /// Say how important a task is, and put it below only the more important ones.
+    pub fn set_priority(&mut self, path: &str, p: Option<u8>) {
+        let cards = self.task_cards();
+        let Some(c) = cards.iter().find(|c| c.path == path) else { return };
+        let col: Vec<Card> = column(&cards, c.stage).into_iter().filter(|o| o.path != path && o.parent == c.parent).collect();
+        let order = tasks::order_at(&col, tasks::slot(&col, p));
+        self.edit_task(path, |t| {
+            let t = tasks::set_prop(t, "priority", p.map(|p| p.to_string()).as_deref());
+            tasks::set_prop(&t, "order", Some(&order.to_string()))
+        });
+    }
+
+    /// Put a task under another (after the ones already there), or on its own.
+    pub fn nest_task(&mut self, path: &str, parent: Option<String>, stage: Stage, order: Option<f64>) {
+        let cards = self.task_cards();
+        if parent.as_ref().is_some_and(|p| tasks::is_under(&cards, p, path)) {
+            return self.notify("A task can't be under itself");
+        }
+        let order = order.unwrap_or_else(|| {
+            let col: Vec<Card> = column(&cards, stage).into_iter().filter(|c| c.path != path && c.parent == parent).collect();
+            tasks::order_at(&col, if parent.is_some() { col.len() } else { 0 })
+        });
+        self.edit_task(path, |t| {
+            let t = tasks::set_prop(t, "parent", parent.as_deref().map(tasks::link_prop).as_deref());
+            let t = tasks::set_prop(&t, "stage", Some(stage.key()));
+            tasks::set_prop(&t, "order", Some(&order.to_string()))
+        });
+    }
+
+    /// Put a task in a stage: at `order`, or on top (but below more important ones).
     pub fn move_task(&mut self, path: &str, stage: Stage, order: Option<f64>) {
         let order = order.unwrap_or_else(|| {
-            let col: Vec<Card> = column(&self.task_cards(), stage).into_iter().filter(|c| c.path != path).collect();
-            tasks::order_at(&col, 0)
+            let cards = self.task_cards();
+            let priority = cards.iter().find(|c| c.path == path).and_then(|c| c.priority);
+            let col: Vec<Card> = column(&cards, stage).into_iter().filter(|c| c.path != path).collect();
+            tasks::order_at(&col, tasks::slot(&col, priority))
         });
         self.edit_task(path, |t| {
             let t = tasks::set_prop(t, "stage", Some(stage.key()));
@@ -236,17 +307,35 @@ impl WorkspaceApp {
                     .desired_width(f32::INFINITY),
             );
             if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !self.new_task.trim().is_empty() {
-                self.actions.push(Action::AddTask(std::mem::take(&mut self.new_task).trim().to_owned()));
+                let title = std::mem::take(&mut self.new_task).trim().to_owned();
+                self.actions.push(Action::AddTask { title, priority: self.new_priority.take(), parent: None });
                 r.request_focus(); // ready for the next one
+            }
+            if !self.new_task.trim().is_empty() {
+                ui.horizontal(|ui| priority_choice(ui, &mut self.new_priority));
             }
             ui.add_space(2.0);
         }
-        let mut rects: Vec<(egui::Rect, String)> = Vec::new();
+        let all = self.task_cards();
+        let mut rects: Vec<(egui::Rect, Card, usize)> = Vec::new();
         let list = egui::ScrollArea::vertical().id_salt("cards").auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
-            for c in &cards {
-                let r = self.task_card(ui, c);
-                rects.push((r, c.path.clone()));
+            for (c, depth) in tasks::nested(&cards) {
+                let inset = depth.min(3) as f32 * 16.0;
+                let r = ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.add_space(inset);
+                    ui.vertical(|ui| self.task_card(ui, &c, &all, depth > 0)).inner
+                });
+                let r = r.inner;
+                if depth > 0 {
+                    // An elbow from the one above.
+                    let (x, y) = (r.left() - 9.0, r.top() + 18.0);
+                    let line = egui::Stroke::new(1.0, Color32::from_gray(75));
+                    ui.painter().vline(x, r.top() - 8.0..=y, line);
+                    ui.painter().hline(x..=r.left() - 2.0, y, line);
+                }
+                rects.push((r, c, depth));
             }
         });
 
@@ -255,32 +344,66 @@ impl WorkspaceApp {
         let Some(drag) = egui::DragAndDrop::payload::<CardDrag>(&ctx) else { return };
         let Some(p) = ctx.pointer_interact_pos().filter(|p| area.contains(*p)) else { return };
         ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
-        let others: Vec<Card> = cards.iter().filter(|c| c.path != drag.0).cloned().collect();
-        let spots: Vec<egui::Rect> = rects.iter().filter(|(_, path)| *path != drag.0).map(|(r, _)| *r).collect();
-        let index = spots.iter().position(|r| p.y < r.center().y).unwrap_or(spots.len());
-        let y = match (index.checked_sub(1).and_then(|i| spots.get(i)), spots.get(index)) {
-            (_, Some(r)) => r.top() - 4.0,
-            (Some(r), None) => r.bottom() + 4.0,
-            (None, None) => list.inner_rect.top() + 4.0,
-        };
+        let held = all.iter().find(|c| c.path == drag.0);
+        let spots: Vec<&(egui::Rect, Card, usize)> = rects.iter().filter(|(_, c, _)| !tasks::is_under(&all, &c.path, &drag.0)).collect();
+        let drop = ui.input(|i| i.pointer.any_released());
         ui.painter().rect_stroke(area, 8.0, egui::Stroke::new(1.0, stage_color(stage).gamma_multiply(0.6)), egui::StrokeKind::Inside);
-        ui.painter().hline(area.shrink(10.0).x_range(), y, egui::Stroke::new(2.0, crate::render::ACCENT));
-        if ui.input(|i| i.pointer.any_released()) && egui::DragAndDrop::take_payload::<CardDrag>(&ctx).is_some() {
-            let same = cards.iter().position(|c| c.path == drag.0) == Some(index);
-            if !same {
-                let order = Some(tasks::order_at(&others, index));
-                self.actions.push(Action::MoveTask { path: drag.0.clone(), stage, order });
+
+        // Onto the middle of another: under that one.
+        let onto = spots.iter().find(|(r, ..)| r.shrink2(egui::vec2(0.0, r.height() * 0.25)).y_range().contains(p.y));
+        let action = if let Some((r, c, _)) = onto {
+            ui.painter().rect_stroke(*r, 6.0, egui::Stroke::new(2.0, crate::render::ACCENT), egui::StrokeKind::Outside);
+            let already = held.is_some_and(|h| h.parent.as_deref() == Some(c.path.as_str()) && h.stage == stage);
+            (!already).then(|| Action::Nest { path: drag.0.clone(), parent: Some(c.path.clone()), stage, order: None })
+        } else {
+            // Between two: there. It stays under its parent as long as it's among its own.
+            let index = spots.iter().position(|(r, ..)| p.y < r.center().y).unwrap_or(spots.len());
+            let above = index.checked_sub(1).and_then(|i| spots.get(i));
+            let was = held.and_then(|h| h.parent.clone());
+            let parent = was.clone().filter(|w| above.is_some_and(|(_, c, _)| c.path == *w || c.parent.as_ref() == Some(w)));
+            let sibling = |(_, c, depth): &(egui::Rect, Card, usize)| match &parent {
+                Some(w) => c.parent.as_ref() == Some(w),
+                None => *depth == 0,
+            };
+            let siblings: Vec<Card> = spots.iter().filter(|s| sibling(s)).map(|(_, c, _)| c.clone()).collect();
+            let at = spots[..index].iter().filter(|s| sibling(s)).count();
+            let y = match (above, spots.get(index)) {
+                (_, Some((r, ..))) => r.top() - 4.0,
+                (Some((r, ..)), None) => r.bottom() + 4.0,
+                (None, None) => list.inner_rect.top() + 4.0,
+            };
+            let mut x = area.shrink(10.0).x_range();
+            if parent.is_some() {
+                x.min += 16.0;
             }
+            ui.painter().hline(x, y, egui::Stroke::new(2.0, crate::render::ACCENT));
+            let order = tasks::order_at(&siblings, at);
+            let there = |i: usize, o: fn(f64, f64) -> bool| siblings.get(i).is_none_or(|s| held.is_some_and(|h| o(s.order, h.order)));
+            let same = held.is_some_and(|h| h.stage == stage && h.parent == parent)
+                && at.checked_sub(1).is_none_or(|i| there(i, |s, h| s <= h))
+                && there(at, |s, h| s >= h);
+            if same {
+                None
+            } else if parent == was {
+                Some(Action::MoveTask { path: drag.0.clone(), stage, order: Some(order) })
+            } else {
+                Some(Action::Nest { path: drag.0.clone(), parent, stage, order: Some(order) })
+            }
+        };
+        if drop && egui::DragAndDrop::take_payload::<CardDrag>(&ctx).is_some() {
+            self.actions.extend(action);
         }
     }
 
-    fn task_card(&mut self, ui: &mut egui::Ui, c: &Card) -> egui::Rect {
+    /// `under`: it's shown right below the task it's part of.
+    fn task_card(&mut self, ui: &mut egui::Ui, c: &Card, all: &[Card], under: bool) -> egui::Rect {
         #[cfg(not(target_arch = "wasm32"))]
         let run = c.claude.as_ref().and_then(|log| {
             self.load_log(log);
-            self.claude.get(log).map(|t| t.status).filter(|s| *s != crate::claude::Status::Done)
+            self.claude.get(log).map(|t| (t.status, t.elapsed(), t.setup.mode.label())).filter(|(s, ..)| *s != crate::claude::Status::Done)
         });
         let bg = ui.painter().add(egui::Shape::Noop);
+        let mut chip = egui::Rect::NOTHING;
         let done = c.stage == Stage::Done;
         let frame = egui::Frame::new().inner_margin(egui::Margin::symmetric(12, 10)).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -288,11 +411,31 @@ impl WorkspaceApp {
             let title = RichText::new(&c.title).size(14.5);
             let title = if done { title.color(Color32::from_gray(140)) } else { title.color(Color32::from_gray(225)) };
             ui.add(egui::Label::new(title).wrap().selectable(false));
+            if !done {
+                let about = if c.about.is_empty() { "No description yet" } else { c.about.as_str() };
+                let about = RichText::new(about).size(12.0).color(Color32::from_gray(if c.about.is_empty() { 95 } else { 150 }));
+                ui.add(egui::Label::new(about).wrap().selectable(false));
+            }
             let mut facts: Vec<(String, Color32)> = Vec::new();
             let weak = Color32::from_gray(130);
             #[cfg(not(target_arch = "wasm32"))]
-            if let Some(s) = run {
-                facts.push((format!("● {}", s.label()), s.color()));
+            if let Some((s, secs, mode)) = run {
+                ui.horizontal(|ui| {
+                    crate::chat::status_label(ui, s, 11.5);
+                    let time = if secs > 0 { format!("{}:{:02} · {mode}", secs / 60, secs % 60) } else { mode.to_owned() };
+                    ui.add(egui::Label::new(RichText::new(time).size(11.5).color(weak)).selectable(false));
+                });
+            }
+            let parts: Vec<&Card> = all.iter().filter(|o| o.parent.as_deref() == Some(c.path.as_str())).collect();
+            if !parts.is_empty() {
+                let finished = parts.iter().filter(|o| o.stage == Stage::Done).count();
+                facts.push((format!("{finished}/{} parts done", parts.len()), weak));
+            }
+            if let Some(p) = c.parent.as_ref().filter(|_| !under).and_then(|p| all.iter().find(|o| o.path == *p)) {
+                facts.push((format!("part of {}", short_title(&p.title)), weak));
+            }
+            if c.images > 0 {
+                facts.push((format!("{} image{}", c.images, if c.images == 1 { "" } else { "s" }), weak));
             }
             if c.checks.1 > 0 {
                 facts.push((format!("{}/{} ticked", c.checks.0, c.checks.1), weak));
@@ -303,9 +446,13 @@ impl WorkspaceApp {
             if let Some(n) = c.issue {
                 facts.push((format!("#{n}"), weak));
             }
-            if !facts.is_empty() {
+            if let Some(a) = c.created.as_deref().filter(|_| !done).and_then(|d| tasks::age(d, chrono::Local::now().date_naive())) {
+                facts.push((a, Color32::from_gray(105)));
+            }
+            {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;
+                    chip = priority_mark(ui, c.priority);
                     for (t, col) in facts {
                         ui.add(egui::Label::new(RichText::new(t).size(11.5).color(col)).selectable(false));
                     }
@@ -329,7 +476,26 @@ impl WorkspaceApp {
             self.actions.push(Action::Open(c.path.clone()));
         }
         r.context_menu(|ui| self.card_menu(ui, c));
+        // (After the card, so it's on top of it.)
+        let chip = ui.interact(chip.expand(3.0), r.id.with("priority"), egui::Sense::click()).on_hover_text("Priority: 1 is the most important");
+        chip.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Priority of {}", c.title)));
+        egui::Popup::menu(&chip).show(|ui| self.priority_menu(ui, c));
         rect
+    }
+
+    fn priority_menu(&mut self, ui: &mut egui::Ui, c: &Card) {
+        for p in [Some(1), Some(2), Some(3), None] {
+            let label = match p {
+                Some(1) => "1 · most important",
+                Some(2) => "2",
+                Some(_) => "3",
+                None => "No priority",
+            };
+            if ui.selectable_label(c.priority == p, RichText::new(label).color(priority_color(p))).clicked() {
+                self.actions.push(Action::SetPriority(c.path.clone(), p));
+                ui.close();
+            }
+        }
     }
 
     fn card_menu(&mut self, ui: &mut egui::Ui, c: &Card) {
@@ -343,10 +509,17 @@ impl WorkspaceApp {
         for s in Stage::ALL.into_iter().filter(|s| *s != c.stage) {
             pick(ui, &format!("Move to {}", s.label()), Action::MoveTask { path: c.path.clone(), stage: s, order: None });
         }
+        if c.parent.is_some() {
+            pick(ui, "Take out of its parent", Action::Nest { path: c.path.clone(), parent: None, stage: c.stage, order: None });
+        }
+        ui.menu_button("Priority", |ui| self.priority_menu(ui, c));
         #[cfg(not(target_arch = "wasm32"))]
         if c.claude.is_none() {
             ui.separator();
-            pick(ui, "Run with Claude", Action::RunTask(c.path.clone()));
+            if ui.button("Run with Claude").clicked() {
+                self.actions.push(Action::RunTask(c.path.clone()));
+                ui.close();
+            }
         }
         ui.separator();
         #[cfg(not(target_arch = "wasm32"))]
@@ -380,8 +553,7 @@ impl WorkspaceApp {
             if !note.source {
                 ui.add_space(8.0);
                 self.results_section(ui, &mut note);
-                #[cfg(not(target_arch = "wasm32"))]
-                self.claude_section(ui, &note);
+                self.family(ui, &note);
                 ui.add_space(160.0);
             }
         });
@@ -397,6 +569,12 @@ impl WorkspaceApp {
                 if ui.selectable_label(on, text).clicked() && !on {
                     self.actions.push(Action::MoveTask { path: note.path.clone(), stage: s, order: None });
                 }
+            }
+            ui.separator();
+            let mut p = card.priority;
+            priority_choice(ui, &mut p);
+            if p != card.priority {
+                self.actions.push(Action::SetPriority(note.path.clone(), p));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.selectable_label(note.source, "Source").on_hover_text("The task's file as plain text (Ctrl+E)").clicked() {
@@ -449,59 +627,38 @@ impl WorkspaceApp {
         }
     }
 
-    /// What Claude did and said, below the task.
-    #[cfg(not(target_arch = "wasm32"))]
-    fn claude_section(&mut self, ui: &mut egui::Ui, note: &NotePage) {
-        let Some(log) = tasks::card(&note.path, &note.text).claude else { return };
-        self.load_log(&log);
-        let Some(t) = self.claude.get(&log) else { return };
-        let (status, error) = (t.status, t.error.clone());
-        let rounds = t.rounds.clone();
-        ui.add_space(18.0);
-        ui.horizontal(|ui| {
-            section_title(ui, "Claude");
-            ui.label(RichText::new(format!("● {}", status.label())).color(status.color()));
-        });
-        let last = rounds.len().saturating_sub(1);
-        for (i, r) in rounds.iter().enumerate() {
-            ui.push_id(("round", i), |ui| {
-                if i > 0 {
-                    ui.add_space(8.0);
-                    egui::Frame::new().fill(COLUMN_BG).corner_radius(6.0).inner_margin(10).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        self.show_markdown(ui, &r.prompt, &note.path);
-                    });
-                }
-                let busy = i == last && status.is_busy();
-                if !r.steps.is_empty() {
-                    let n = r.steps.len();
-                    let title = if n == 1 { "1 step".to_owned() } else { format!("{n} steps") };
-                    egui::CollapsingHeader::new(RichText::new(title).weak()).id_salt("steps").show(ui, |ui| {
-                        for s in &r.steps {
-                            ui.label(RichText::new(format!("{}  {}", s.verb, s.arg)).small().color(Color32::from_gray(160)));
-                        }
-                    });
-                }
-                if busy {
-                    let now = r.steps.last().map_or("Starting…".to_owned(), |s| format!("{} {}", s.verb, s.arg));
-                    ui.label(RichText::new(now).color(Color32::from_gray(170)).italics());
-                }
-                if let Some(res) = &r.result {
-                    self.show_markdown(ui, res, &note.path);
+    /// The task this one is under, and the ones under it.
+    fn family(&mut self, ui: &mut egui::Ui, note: &NotePage) {
+        let cards = self.task_cards();
+        let parent = tasks::card(&note.path, &note.text).parent;
+        if let Some(p) = parent.as_ref().and_then(|p| cards.iter().find(|c| c.path == *p)) {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Part of").weak());
+                if ui.link(&p.title).clicked() {
+                    self.actions.push(Action::Open(p.path.clone()));
                 }
             });
         }
-        if let Some(e) = error {
-            ui.label(RichText::new(e).color(crate::markdown::BAD));
+        let children: Vec<Card> = cards.iter().filter(|c| c.parent.as_deref() == Some(note.path.as_str())).cloned().collect();
+        ui.add_space(10.0);
+        section_title(ui, "Parts");
+        let r = ui.add(
+            egui::TextEdit::singleline(&mut self.new_part)
+                .id(egui::Id::unique("new-part"))
+                .hint_text("Add a task under this one…")
+                .margin(egui::vec2(8.0, 6.0))
+                .desired_width(f32::INFINITY),
+        );
+        if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !self.new_part.trim().is_empty() {
+            let title = std::mem::take(&mut self.new_part).trim().to_owned();
+            self.actions.push(Action::AddTask { title, priority: None, parent: Some(note.path.clone()) });
+            r.request_focus();
         }
-    }
-
-    /// Rendered markdown that can't be written in.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    fn show_markdown(&mut self, ui: &mut egui::Ui, text: &str, from: &str) {
-        let blocks = crate::markdown::parse(text);
-        let (_, clicks) = self.with_md(from, |md| crate::markdown::show(ui, &blocks, md));
-        self.md_clicks(&ui.ctx().clone(), from, clicks);
+        ui.add_space(4.0);
+        for c in &children {
+            self.task_card(ui, c, &cards, true);
+            ui.add_space(4.0);
+        }
     }
 
     /// The right side while a task is open.
@@ -513,52 +670,70 @@ impl WorkspaceApp {
         };
         #[cfg(not(target_arch = "wasm32"))]
         {
-            heading(ui, "CLAUDE");
+            let log = card.claude.clone().filter(|log| self.vault.contains(log));
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.task_details, false, "Claude");
+                ui.selectable_value(&mut self.task_details, true, "Details");
+            });
             ui.separator();
-            let mut actions = Vec::new();
-            let known = card.claude.clone().filter(|log| self.vault.contains(log));
-            let mut can_start = known.is_none();
-            if let Some(log) = &known {
-                crate::claude_ui::panel(ui, &mut self.claude, &*self.storage, log, &mut actions);
-                can_start = self.claude.get(log).is_none_or(|t| !t.status.is_busy() && t.copy.is_none());
-                if can_start {
-                    ui.add_space(6.0);
-                }
-            }
-            if can_start {
-                let start = |ui: &mut egui::Ui, app: &mut Self, actions: &mut Vec<Action>, label: &str| {
-                    crate::claude_ui::run_options(ui, &app.claude, &mut app.claude_opts);
-                    ui.add_space(6.0);
-                    if ui.button(RichText::new(label).strong()).clicked() {
-                        actions.push(Action::RunTask(path.clone()));
+            if !self.task_details {
+                match &log {
+                    Some(log) => self.chat(ui, log),
+                    None => {
+                        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                        ui.label(RichText::new("Claude gets the title, the description, and the notes, images and board items it links to. You can follow what it does here, and write to it while it works.").weak());
+                        ui.add_space(8.0);
+                        self.start_claude(ui, &path, "Run with Claude");
+                        });
                     }
-                };
-                if known.is_some() {
-                    egui::CollapsingHeader::new("Start over").id_salt("start-over").show(ui, |ui| {
-                        ui.label(RichText::new("A new conversation with the task as it is now. The old log stays in _claude.").small().weak());
-                        start(ui, self, &mut actions, "Run again");
-                    });
-                } else {
-                    ui.label(
-                        RichText::new("Claude gets the title, the description, and the notes, images and board items it links to. It records before and after here when it can.")
-                            .small()
-                            .weak(),
-                    );
-                    ui.add_space(4.0);
-                    start(ui, self, &mut actions, "Run with Claude");
+                }
+                return;
+            }
+        }
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| self.task_details_tab(ui, &path, &card, &links));
+    }
+
+    /// The choices for a run, and the button that starts it.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn start_claude(&mut self, ui: &mut egui::Ui, path: &str, label: &str) {
+        self.setup_choices(ui);
+        ui.add_space(8.0);
+        crate::claude_ui::run_options(ui, &self.claude, &mut self.claude_opts);
+        ui.add_space(8.0);
+        if ui.button(RichText::new(label).strong()).clicked() {
+            self.actions.push(Action::RunTask(path.to_owned()));
+        }
+    }
+
+    fn task_details_tab(&mut self, ui: &mut egui::Ui, path: &str, card: &Card, links: &[(String, usize)]) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if let Some(log) = &card.claude {
+                self.load_log(log);
+                if let Some(t) = self.claude.get(log) {
+                    heading(ui, "CLAUDE");
+                    ui.separator();
+                    let can_start = !t.status.is_busy() && t.copy.is_none();
+                    crate::claude_ui::run_info(ui, t, &mut self.actions);
+                    if can_start {
+                        ui.add_space(6.0);
+                        egui::CollapsingHeader::new("Start over").id_salt("start-over").show(ui, |ui| {
+                            ui.label(RichText::new("A new conversation with the task as it is now. The old log stays in _claude.").small().weak());
+                            self.start_claude(ui, path, "Run again");
+                        });
+                    }
+                    ui.add_space(12.0);
                 }
             }
-            self.actions.extend(actions);
-            ui.add_space(12.0);
-            self.github_section(ui, &card);
+            self.github_section(ui, card);
         }
-        let _ = &card;
-        self.backlinks_list(ui, &links);
+        let _ = card;
+        self.backlinks_list(ui, links);
         ui.add_space(12.0);
         ui.horizontal_wrapped(|ui| {
-            crate::panels::place_buttons(ui, &path, &mut self.actions);
+            crate::panels::place_buttons(ui, path, &mut self.actions);
             if ui.button("Delete").clicked() {
-                self.actions.push(Action::Dialog(crate::app::Dialog::Trash { path: path.clone() }));
+                self.actions.push(Action::Dialog(crate::app::Dialog::Trash { path: path.to_owned() }));
             }
         });
     }

@@ -86,6 +86,10 @@ The *Tasks* tab is a small kanban: To do, Doing, Review, Done. Drag cards betwee
 
 A task's page is written like any note: title, description, checklists, images.
 
+- **Cards** show how the description starts, the priority, ticked boxes, parts done, images, the GitHub issue, how old the task is, and what Claude is doing on it.
+- **Priority** is 1 (most important) to 3. Click the small square on a card, or the numbers on the task's page. Setting it puts the card below only the more important ones; you can still drag it anywhere.
+- **Parts.** Drag a card onto the middle of another to put it under that one; dropping it between cards only moves it. Or add parts under *Parts* on the task's page. Drag it away, or right-click → *Take out of its parent*, to have it on its own again.
+
 ### Before & after
 
 Below the description, *+ Comparison* gives two sides for images or text: paste or drop an image on either side, or click to write. Two images can be seen side by side or under a slider. *+ Table* is for numbers: with a *Before* and an *After* column, the change is worked out and coloured. They're kept in `_tasks/results/<task>/results.md`. Claude is asked to fill this in when there is something to show.
@@ -103,18 +107,27 @@ Needs the [GitHub CLI](https://cli.github.com), signed in with `gh auth login`, 
 
 Write the task, then press *Run with Claude* in the side panel. It runs [Claude Code](https://docs.claude.com/en/docs/claude-code) in your project. The task moves to *Doing*, and to *Review* when Claude is finished.
 
+- **A conversation.** The side panel is a chat: what Claude says as it says it, every file it reads, edits with their diff, commands with their output (click one to open it). Write to it at any time; while it works, it sees your message at its next step. **Enter** sends, **Shift+Enter** is a new line, and you can paste images. *Stop* stops what it's doing, and you can carry on from there.
+- **Splitting off tasks.** Claude can add tasks itself, and have another Claude start on one, when part of the work stands on its own. They show up in the Tasks tab, linked to the task they came from. A split-off task works in the same folder after the first one is done, or right away in its own copy. To keep this in hand, one conversation starts at most 6 tasks, and it goes at most two levels deep.
+
 - **Context.** Claude gets the title, the description, and the notes, images and board items it links to. It also knows the vault, and it works in the git project that holds the vault (or the vault itself if there's none).
 - **References.** Right-click a board item (card, note, image, group) → *Copy reference*, then paste it into a task or a reply. It's a markdown link such as `[Recall Arrows](<Design/Archer Map.canvas#node-id>)`, and Claude gets that item in full: a group with everything in it, an image as a file it can look at. Right-clicking empty space gives a reference to everything on screen. *Add to task ▸* puts the reference straight into a task. Clicking it opens the board at that item.
-- **Live.** Its steps (files read, searches, edits, commands) show on the task as they happen. When it's done you see the reply and the files it changed.
-- **Permissions.** File edits are allowed. Anything else, like a build command, stops the task with *Needs you*. *Allow and carry on* allows exactly that command for the rest of the task.
-- **Reply.** A finished task keeps its conversation, so you can send another message.
+- **How much it does by itself.** Choose before it starts, or at any time under the box. *Auto* gets on with it, while Claude Code checks each action and holds back what looks risky. *Plan first* changes nothing until you approve its plan. *Edit files* asks before running commands. *Ask first* asks about everything. Your choice is kept for the next task.
+- **Never ask about.** Tick what it may always use: all commands, Unity (the `unity` command), the web, and each MCP server you've added to Claude Code, such as Blender. Greyed out ones can't be reached right now; Blender has to be open with its add-on connected. *All commands* really is all of them, so only tick it for work you trust Claude with.
+- **When it asks**, allow that one thing, everything of its kind for this conversation, or everything that's waiting at once.
+- **Notifications.** When a task needs you, is done or went wrong, it says so at the bottom of the app; *Answer* takes you there. If you're in another program, Windows shows it too, and clicking that brings the app up.
+- **The row under the box**: `+` mentions a note or image, `/` lists the commands (Claude Code's own, your skills, and `/usage`, `/context`, `/model`, `/effort`, `/permissions`, `/agents`), then how full the context is (click for what's in it and your limits), Claude's helpers, and the model and effort. *cache 42m* at the top is how long a reply stays cheap.
+- **Closing the app** doesn't stop Claude: it works on, and the conversation is there when you open the app again. If it has a question, it waits for you. Only *Stop* stops it. (Shutting down the computer does too.) A conversation in which nothing happens lets go of Claude after 5 minutes (10 with the app closed); replying picks it up again.
 - **Several at once.** Every task writes what it's doing and which files it has changed to `.workspace/claude/tasks.md`. Each task is told to read it before editing and when a build fails, and to stay out of files another task is changing. Two tasks in the same folder can either run side by side or, with *Wait for … to finish first* ticked, queue one after another.
 - **Its own copy.** *Work in → Its own copy* runs the task in a git worktree next to the project (`<project>.claude/<name>`), on a branch `claude/<name>`. It starts from your current files, uncommitted changes included. When it's done, *Apply to project* brings its changes into the project and removes the copy; *Discard copy* throws them away. If the same files changed in the project meanwhile, *Apply to project* refuses and changes nothing.
-- **Log.** Each task is a note in `_claude/` with its prompt, steps, replies and changed files. The task links to it with *Open log*. Claude cards already on your boards keep working; *Make a task from it* turns an unstarted one into a task.
+- **Log.** Each task is a note in `_claude/` with its prompt, steps, replies and changed files. The task links to it with *Details → Open log*. Diffs and command output are only kept while the conversation is going on. Claude cards already on your boards keep working; *Make a task from it* turns an unstarted one into a task.
 
-Needs the Claude Code CLI: `npm install -g @anthropic-ai/claude-code`, then run `claude` once to sign in. The app looks for `claude` on PATH and in the usual install folders; set `WORKSPACE_CLAUDE` to point it elsewhere.
+Needs the Claude Code CLI: `npm install -g @anthropic-ai/claude-code`, then run `claude` once to sign in. The app looks for `claude` on PATH, in the usual install folders, and in the Claude Code extension for VS Code; set `WORKSPACE_CLAUDE` to point it elsewhere.
+
+**Updating.** Build a new version while the app is open (`cargo build -p workspace --release`) and *Update the app* appears at the top. It closes the window and opens the new version where you were; Claude works on meanwhile.
 
 `cargo test -p workspace claude_tasks_side_by_side -- --ignored` runs three tasks (two in the project, one in its own copy) against a stand-in Claude in `crates/app/test-data` (needs git and Python).
+`cargo test -p workspace claude_chats -- --ignored` does the chat and a split-off task in the app itself, with the same stand-in, and `the_real_claude` with your own Claude (a few cents).
 `cargo test -p workspace issues_sync_both_ways -- --ignored` does the same for the GitHub sync, against a stand-in `gh`.
 `cargo test -p workspace draw_the_screens -- --ignored` draws the main screens to PNG files without opening a window.
 
