@@ -45,6 +45,7 @@ mod storage;
 mod tasks;
 mod tasks_ui;
 mod text_cache;
+mod videos;
 // (Some colours are only for the Claude chat, which the browser version has none of.)
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 mod theme;

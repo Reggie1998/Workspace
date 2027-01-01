@@ -66,6 +66,7 @@ impl WorkspaceApp {
             ctx: ui.ctx(),
             painter: &painter,
             textures: &mut self.textures,
+            videos: &mut self.videos,
             storage: &*self.storage,
             notes: &self.notes,
             #[cfg(not(target_arch = "wasm32"))]
@@ -137,6 +138,7 @@ impl WorkspaceApp {
             );
         }
 
+        self.board_videos(ui, rect, cur, &xf);
         self.text_editor(ui, rect, cur, &xf);
     }
 
@@ -490,6 +492,70 @@ impl WorkspaceApp {
         }
     }
 
+    /// The buttons of the videos on the board, and the one that's playing.
+    fn board_videos(&mut self, ui: &mut egui::Ui, canvas: egui::Rect, cur: BoardId, xf: &Xform) {
+        use crate::videos::{self, Pressed, Video};
+        let Some(board) = self.vault.board(cur, &*self.storage, &mut self.ids) else { return };
+        let view = xf.rect_to_world(canvas);
+        let editing = self.editing.as_ref().map(|e| e.id);
+        let found: Vec<(WidgetId, Rect, Video)> = board
+            .widgets_in(&board.chunks_in(&view), &view)
+            .into_iter()
+            .filter(|w| editing != Some(w.id))
+            .filter_map(|w| Some((w.id, w.rect, Video::of_widget(&w.kind)?)))
+            .collect();
+        ui.set_clip_rect(canvas);
+        for (id, r, video) in found {
+            let (sr, key, ui_id) = (xf.rect_to_screen(&r), videos::key(("widget", id.0)), egui::Id::unique(("video", id.0)));
+            if self.videos.is_playing(key) {
+                let (bar, body) = render::video_parts(sr);
+                self.videos.show_at(body, canvas);
+                match videos::bar_buttons(ui, bar, ui_id) {
+                    Some(Pressed::Stop) => self.videos.stop(),
+                    Some(Pressed::Browser) => {
+                        self.videos.stop();
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(video.url()));
+                    }
+                    None => {}
+                }
+                continue;
+            }
+            let (c, size) = videos::layout(sr.shrink(1.0)).button();
+            // (Not through something that's on top of it.)
+            if sr.width() < 40.0 || board.hit_test(xf.to_world(c)) != Some(id) {
+                continue;
+            }
+            let hit = ui.interact(egui::Rect::from_center_size(c, egui::Vec2::splat(size * 2.0)), ui_id, Sense::click());
+            hit.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Play the video"));
+            if hit.hovered() {
+                videos::paint_button(&ui.painter_at(canvas), (c, size), true);
+            }
+            if hit.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                // Give it room first, if it has too little.
+                let [w, h] = videos::CARD;
+                let mut r = r;
+                if (r.height() < r.width() * 0.45 || r.width() < w * 0.6)
+                    && let Some(dst) = board.widget_mut(id)
+                {
+                    let w = r.width().max(w);
+                    r = Rect::from_min_size(r.min, V2::new(w, w * h / videos::CARD[0]));
+                    dst.rect = r;
+                    board.update_geometry(id);
+                }
+                // And have all of it on screen, large enough to watch.
+                let sr = xf.rect_to_screen(&r);
+                if !canvas.contains_rect(sr) || sr.width() < 320.0 {
+                    let fits = (canvas.width() as f64 / r.width()).min(canvas.height() as f64 / r.height()) * 0.92;
+                    board.camera.zoom = board.camera.zoom.max(480.0 / r.width()).min(fits).clamp(MIN_ZOOM, MAX_ZOOM);
+                    board.camera.center = r.center();
+                }
+                self.selected = Some(id);
+                let on = self.view.path().unwrap_or_default().to_owned();
+                self.videos.play(ui.ctx(), key, video, on);
+            }
+        }
+    }
+
     /// Edit text in place, on top of the widget.
     fn text_editor(&mut self, ui: &mut egui::Ui, canvas: egui::Rect, cur: BoardId, xf: &Xform) {
         let Some((id, focus_pending)) = self.editing.as_ref().map(|e| (e.id, e.focus_pending)) else {
@@ -554,9 +620,22 @@ impl WorkspaceApp {
         if resp.changed()
             && let Some(dst) = board.widget_mut(id)
         {
+            // A link to a video gets room for it.
+            let mut grown = false;
+            if let WidgetKind::Card { text: was } = &dst.kind
+                && crate::videos::Video::of_text(&text).is_some()
+                && crate::videos::Video::of_text(was).is_none()
+            {
+                let [w, h] = crate::videos::CARD;
+                dst.rect = Rect::from_min_size(dst.rect.min, V2::new(dst.rect.width().max(w), dst.rect.height().max(h)));
+                grown = true;
+            }
             match &mut dst.kind {
                 WidgetKind::Card { text: t } | WidgetKind::Label { text: t, .. } => *t = text,
                 _ => {}
+            }
+            if grown {
+                board.update_geometry(id);
             }
         }
     }

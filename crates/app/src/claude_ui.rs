@@ -17,6 +17,8 @@ pub enum ClaudeCmd {
     /// To everything it's asking to do.
     AllowWaiting(Answer),
     Setup(Setup),
+    /// Instead of waiting for other tasks.
+    StartNow,
     Stop,
     Apply,
     Discard,
@@ -26,12 +28,13 @@ pub enum ClaudeCmd {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RunOptions {
     pub place: Place,
+    /// Until those that are busy in the same folder now are done.
     pub wait: bool,
 }
 
 impl Default for RunOptions {
     fn default() -> Self {
-        Self { place: Place::Project, wait: true }
+        Self { place: Place::Project, wait: false }
     }
 }
 
@@ -95,11 +98,15 @@ impl WorkspaceApp {
 
     /// Hand a task to Claude: its title and description are the prompt.
     pub fn run_task(&mut self, path: &str) {
-        self.run_task_with(path, self.claude_opts, self.config.claude.clone());
+        let waits = self.claude_opts.wait && self.claude_opts.place == Place::Project;
+        self.claude_opts.wait = false; // it was about the ones busy now
+        let after = if waits { self.claude.busy_in(&self.claude.project()).iter().map(|t| t.path.clone()).collect() } else { Vec::new() };
+        self.run_task_with(path, self.claude_opts.place, after, self.config.claude.clone());
         self.task_details = false; // show the conversation
     }
 
-    fn run_task_with(&mut self, path: &str, opts: RunOptions, setup: Setup) {
+    /// `after`: the conversations it waits for.
+    fn run_task_with(&mut self, path: &str, place: Place, after: Vec<String>, setup: Setup) {
         self.flush();
         let Some(text) = self.vault.read_text(path, &*self.storage) else {
             return self.notify(format!("{path} doesn't exist"));
@@ -118,7 +125,7 @@ impl WorkspaceApp {
 
         self.claude.create(&log, now_utc());
         if let Some(t) = self.claude.get_mut(&log) {
-            (t.place, t.wait, t.results) = (opts.place, opts.wait, Some(full_results));
+            (t.place, t.after, t.results) = (place, after, Some(full_results));
             t.title = card.title.clone();
             t.setup = setup;
         }
@@ -189,7 +196,14 @@ impl WorkspaceApp {
                 if setup.mode == Mode::Plan {
                     setup.mode = Mode::Edits;
                 }
-                self.run_task_with(&path, RunOptions { place: if own { Place::OwnCopy } else { Place::Project }, wait: true }, setup);
+                // In the same folder, parts of one job go one after another.
+                let mut after = Vec::new();
+                if !own {
+                    after.push(c.log.clone());
+                    let others = self.task_cards().into_iter().filter(|o| parent.as_ref().is_some_and(|p| o.parent.as_deref() == Some(p.path.as_str())));
+                    after.extend(others.filter_map(|o| o.claude));
+                }
+                self.run_task_with(&path, if own { Place::OwnCopy } else { Place::Project }, after, setup);
                 self.notify(format!("Claude split off a task: \"{title}\""));
                 let how = if own {
                     "Another Claude is starting on it now, in its own copy of the project. Its changes aren't in this folder until the user applies them."
@@ -325,6 +339,7 @@ impl WorkspaceApp {
                 crate::save_config(&self.config);
                 self.claude.set_setup(&path, s);
             }
+            ClaudeCmd::StartNow => self.claude.start_now(&path),
             ClaudeCmd::Stop => self.claude.stop(&path),
             ClaudeCmd::Apply => match self.claude.apply(&path) {
                 Ok(msg) => self.notify(msg),
@@ -652,9 +667,9 @@ pub fn run_options(ui: &mut egui::Ui, tasks: &Tasks, opts: &mut RunOptions) {
         );
         return;
     }
-    let others = tasks.busy_in(&project, "");
+    let others: Vec<&str> = tasks.busy_in(&project).iter().map(|t| t.title.as_str()).collect();
     if !others.is_empty() {
         ui.checkbox(&mut opts.wait, format!("Wait for {} to finish first", others.join(", ")))
-            .on_hover_text("Otherwise both work on the same files at once. They can see what the other is changing, but builds may catch the other's half-finished work.");
+            .on_hover_text("Otherwise it starts right away, alongside. Each can see which files the others are changing and stays out of them, but a build may catch half-finished work.");
     }
 }

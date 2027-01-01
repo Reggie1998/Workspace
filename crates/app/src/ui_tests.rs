@@ -522,6 +522,187 @@ fn a_page_stays_where_it_was() {
     assert_eq!((b.app().view.clone(), b.at("below 0")), (View::Task(TASK.into()), was));
 }
 
+/// What typing in a long conversation costs per frame, without the graphics card:
+/// `cargo test --release -p workspace typing_in_a_long_chat -- --ignored --nocapture`
+#[test]
+#[ignore = "a measurement"]
+fn typing_in_a_long_chat() {
+    use eframe::App;
+    use serde_json::json;
+    let body = "Each tree has its own material. Share one, and check it at night.\n\n".repeat(12);
+    let task = format!("---\ntask: true\nstage: doing\nclaude: \"[[_claude/Trees]]\"\n---\n# Trees\n\n{body}");
+    let mut files = vec![("_tasks/Trees.md".to_owned(), task), ("_claude/Trees.md".to_owned(), LOG.to_owned())];
+    files.extend((0..400).map(|i| (format!("Area {}/Note {i}.md", i % 8), format!("# Note {i}\n\nSee [[Note {}]].\n", i / 2))));
+    files.extend((0..60).map(|i| (format!("_tasks/Other {i}.md"), format!("---\ntask: true\nstage: todo\n---\n# Other {i}\n"))));
+    let files: Vec<(&str, &str)> = files.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+    let mut b = Bench::new(&files);
+    let ctx = b.h.ctx.clone();
+    ctx.set_fonts(crate::fonts::load("Lato", "Cascadia Code"));
+    for i in 0..8 {
+        b.app().vault.set_folder_open(&format!("Area {i}"), true);
+    }
+    let log = "_claude/Trees.md";
+    b.app().load_log(log);
+    let t = b.app().claude.get_mut(log).unwrap();
+    for i in 0..40 {
+        let answer = format!("## Part {i}\n\nThe **material** is shared now, see `Tree.cs`. {}\n\n- one\n- two\n\n| a | b |\n|---|---|\n| 1 | 2 |\n", "It is a lot faster than it was before. ".repeat(12));
+        t.rounds.push(crate::claude::Round { prompt: "Go on, and look at the other ones".into(), result: Some(answer.clone()), ..Default::default() });
+        for s in 0..25 {
+            let id = format!("{i}-{s}");
+            t.handle(&json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": id, "name": "Bash", "input": {"command": "cat tests", "description": "Look"}}]}}));
+            t.handle(&json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": id, "content": "a line of output\n".repeat(40)}]}}));
+            if s % 6 == 0 {
+                t.handle(&json!({"type": "assistant", "message": {"content": [{"type": "text", "text": answer}]}}));
+            }
+        }
+    }
+    b.open("_tasks/Trees.md");
+    b.steps(5);
+    ctx.disable_accesskit(); // as in the app, unless a screen reader is on
+    let id = crate::claude_ui::prompt_id(log);
+    ctx.memory_mut(|m| m.request_focus(id));
+    let mut frame = eframe::Frame::_new_kittest();
+    for running in [false, true] {
+        let t = b.app().claude.get_mut(log).unwrap();
+        t.status = if running { crate::claude::Status::Running } else { crate::claude::Status::Done };
+        for typing in [false, true] {
+            let (mut logic, mut ui_time, mut mesh, mut soon) = (vec![], vec![], vec![], 0);
+            for f in 0..120 {
+                let events = if typing && f % 2 == 0 { vec![Event::Text("a".into())] } else { vec![] };
+                let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1030.0))), events, focused: true, time: Some(100.0 + f64::from(f) / 60.0), ..Default::default() };
+                let app = b.h.state_mut();
+                let (mut a, mut u) = (0.0, 0.0);
+                let mut out = ctx.run_ui(input, |ui| {
+                    let t = std::time::Instant::now();
+                    app.logic(&ui.ctx().clone(), &mut frame);
+                    a += t.elapsed().as_secs_f64() * 1e3;
+                    let t = std::time::Instant::now();
+                    app.ui(ui, &mut frame);
+                    u += t.elapsed().as_secs_f64() * 1e3;
+                });
+                out.textures_delta.clear();
+                let t = std::time::Instant::now();
+                let delay = out.viewport_output.values().map(|v| v.repaint_delay).min().unwrap();
+                soon += u32::from(delay < std::time::Duration::from_millis(20));
+                std::hint::black_box(ctx.tessellate(out.shapes, out.pixels_per_point));
+                if f >= 20 {
+                    logic.push(a);
+                    ui_time.push(u);
+                    mesh.push(t.elapsed().as_secs_f64() * 1e3);
+                }
+            }
+            let line = |mut v: Vec<f64>| {
+                v.sort_by(f64::total_cmp);
+                format!("{:5.2} (worst {:5.2})", v[v.len() / 2], v[v.len() - 1])
+            };
+            println!("running {running:5} typing {typing:5}: logic {} ui {} mesh {} ms, {soon}/120 redraw at once", line(logic), line(ui_time), line(mesh));
+        }
+    }
+    // Typing for real: what's typed is saved meanwhile, and the running task saves its log.
+    for i in 0..2400 {
+        std::fs::create_dir_all(b.dir.join(format!("Old/Part {}", i % 60))).unwrap();
+        std::fs::write(b.dir.join(format!("Old/Part {}/Page {i}.md", i % 60)), format!("# Page {i}\n\nSee [[Note {}]].\n", i % 300)).unwrap();
+    }
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let mut times = vec![];
+    for f in 0..600 {
+        let events = if f % 8 == 0 { vec![Event::Text("a".into())] } else { vec![] };
+        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1030.0))), events, focused: true, time: Some(200.0 + f64::from(f) / 60.0), ..Default::default() };
+        let app = b.h.state_mut();
+        if f % 50 == 0 {
+            app.vault.write_text(log, &format!("{LOG}{f}"), &mut *app.storage).unwrap();
+        }
+        let t = std::time::Instant::now();
+        let mut out = ctx.run_ui(input, |ui| {
+            app.logic(&ui.ctx().clone(), &mut frame);
+            app.ui(ui, &mut frame);
+        });
+        out.textures_delta.clear();
+        if f > 60 {
+            times.push(t.elapsed().as_secs_f64() * 1e3);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(14));
+    }
+    let slow = times.iter().filter(|t| **t > 10.0).count();
+    times.sort_by(f64::total_cmp);
+    println!("while saving: median {:.2} ms, worst {:.2} ms, {slow} of {} frames over 10 ms", times[times.len() / 2], times[times.len() - 1], times.len());
+    println!("vault files: {}", b.app().vault.file_count());
+    let app = b.app();
+    app.vault.rescan(&*app.storage);
+    let t = std::time::Instant::now();
+    app.vault.backlinks("Area 1/Note 1.md", &*app.storage);
+    println!("finding what links to a note: {:.0} ms the first time", t.elapsed().as_secs_f64() * 1e3);
+}
+
+/// Links to videos are videos on boards and in notes, unless there's more on the card.
+#[test]
+fn videos_on_boards_and_in_notes() {
+    use crate::videos::{Video, key};
+    const LINK: &str = "https://youtu.be/aqz-KE-bpKQ";
+    let board = format!(r#"{{"nodes":[{{"id":"v","type":"text","text":"{LINK}","x":0,"y":0,"width":300,"height":80}},{{"id":"t","type":"text","text":"see {LINK}","x":0,"y":400,"width":300,"height":80}}],"edges":[]}}"#);
+    let mut b = Bench::new(&[("V.canvas", &board), ("N.md", &format!("Watch this:\n\n{LINK}\n\nEnd, and {LINK} is only a link\n"))]);
+    b.app().videos.set_about("aqz-KE-bpKQ", "Big Buck Bunny", png(320, 180, [90, 140, 220]));
+    b.open("V.canvas");
+    b.click("Play the video"); // (there's one)
+    let size = |b: &mut Bench, n: usize| {
+        let cur = b.app().current_board().unwrap();
+        let mut all: Vec<_> = b.app().vault.loaded_board(cur).unwrap().all_widgets().into_iter().map(|w| (w.node_id.clone(), w.rect.width(), w.rect.height())).collect();
+        all.sort_by(|a, b| a.0.cmp(&b.0));
+        (all[n].1, all[n].2)
+    };
+    assert_eq!(size(&mut b, 1), (480.0, 270.0), "it got room to play in");
+    if cfg!(windows) {
+        assert!(b.h.query_by_label("Play the video").is_none());
+        b.click("Stop the video");
+    }
+    b.h.get_by_label("Play the video");
+
+    // Pasted on the board, it has room right away.
+    b.h.event(Event::PointerMoved(pos2(900.0, 700.0)));
+    b.h.event(Event::Paste("https://www.youtube.com/watch?v=aqz-KE-bpKQ&t=30".into()));
+    b.steps(3);
+    let cur = b.app().current_board().unwrap();
+    assert!(b.app().vault.loaded_board(cur).unwrap().all_widgets().into_iter().any(|w| Video::of_widget(&w.kind).is_some_and(|v| v.start == 30) && w.rect.width() == 480.0));
+
+    b.open("N.md");
+    b.click("Play the video");
+    assert!(b.app().note.as_ref().unwrap().edit.is_none(), "pressing it doesn't start writing");
+    if cfg!(windows) {
+        let k = key(("page", "aqz-KE-bpKQ"));
+        assert!(b.app().videos.is_playing(k));
+        b.open("V.canvas");
+        assert!(!b.app().videos.is_playing(k), "going elsewhere stops it");
+    }
+}
+
+/// Other programs' changes arrive: what's new shows up and what's gone goes, but a file
+/// that is only saved again doesn't have the whole vault read.
+#[test]
+fn changes_on_disk_are_noticed() {
+    let mut b = Bench::new(&[("A.md", "see [[B]]\n"), ("B.md", "b\n"), ("C.md", "c\n")]);
+    let has = |b: &mut Bench, want: &dyn Fn(&mut WorkspaceApp) -> bool| {
+        let start = std::time::Instant::now();
+        while !want(b.app()) {
+            assert!(start.elapsed().as_secs() < 10, "it wasn't noticed");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            b.steps(1);
+        }
+    };
+    let links = |a: &mut WorkspaceApp| a.vault.backlinks("B.md", &*a.storage);
+    assert_eq!(links(b.app()).len(), 1);
+    // As editors save: a temporary file that takes the old one's place.
+    std::fs::write(b.dir.join(".C.md.tmp"), "now [[B]] too\n").unwrap();
+    std::fs::rename(b.dir.join(".C.md.tmp"), b.dir.join("C.md")).unwrap();
+    has(&mut b, &|a| links(a).len() == 2);
+    std::fs::create_dir_all(b.dir.join("New")).unwrap();
+    std::fs::write(b.dir.join("New/D.md"), "d\n").unwrap();
+    has(&mut b, &|a| a.vault.contains("New/D.md"));
+    std::fs::rename(b.dir.join("New"), b.dir.join("Newer")).unwrap();
+    has(&mut b, &|a| a.vault.contains("Newer/D.md") && !a.vault.contains("New/D.md"));
+    std::fs::remove_file(b.dir.join("A.md")).unwrap();
+    has(&mut b, &|a| !a.vault.contains("A.md") && links(a).len() == 1);
+}
+
 /// Steps are folded into a line; opening it shows them, and opening one what came of it.
 #[test]
 fn steps_fold() {
@@ -644,6 +825,10 @@ fn claude_chats_and_splits_off_a_task() {
     assert_eq!(part.parent.as_deref(), Some("_tasks/Big job.md"));
     let part_log = part.claude.expect("it was started");
     assert_eq!(b.app().claude.get(&part_log).unwrap().status, Status::Queued, "same folder: after this one");
+    b.open(&part.path);
+    b.h.get_by_label("Starts when \"Big job\" is done.");
+    b.h.get_by_label("Start now");
+    b.open("_tasks/Big job.md");
     b.h.get_by_label("Parts");
 
     // Write to it instead of pressing a button.

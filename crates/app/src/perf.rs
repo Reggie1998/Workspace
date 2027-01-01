@@ -62,6 +62,7 @@ fn zoom_sweep() {
     let mut notes = NoteCache::default();
     let mut runs = RunCache::default();
     let mut textures = TextureCache::default();
+    let mut videos = crate::videos::Videos::default();
     let mut text = TextCache::default();
     let frames = 360;
     let mut samples = Vec::new();
@@ -89,6 +90,7 @@ fn zoom_sweep() {
                 ctx: ui.ctx(),
                 painter: &painter,
                 textures: &mut textures,
+                videos: &mut videos,
                 storage: &storage,
                 overlays: None,
             notes: &notes,

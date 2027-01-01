@@ -38,6 +38,9 @@ const KEEP_IDLE: Duration = Duration::from_secs(300);
 const MAX_DETAIL: usize = 6000;
 /// How often a conversation is saved while Claude talks (what the user does is at once).
 const SAVE_EVERY: Duration = Duration::from_secs(5);
+/// What Claude says comes in many small pieces; drawing the window for each of them would
+/// keep the graphics card busy.
+const SHOW_EVERY: Duration = Duration::from_millis(120);
 
 pub fn is_task_path(path: &str) -> bool {
     path.starts_with("_claude/") && path.ends_with(".md")
@@ -48,7 +51,7 @@ pub enum Status {
     Draft,
     /// Making its own copy of the project.
     Preparing,
-    /// Waiting for another task in the same folder to finish.
+    /// Waiting for the tasks it comes after to finish.
     Queued,
     Running,
     /// Waiting for the user: a permission, or an answer to a question.
@@ -365,7 +368,7 @@ fn tools() -> Value {
                 "description": {"type": "string", "description": "Markdown. Everything someone needs who hasn't seen this conversation: what to do, where, and what done looks like"},
                 "priority": {"type": "integer", "minimum": 1, "maximum": 3, "description": "1 is the most important. Leave it out unless you have a reason"},
                 "start": {"type": "boolean", "description": "Have another Claude start on it. Leave it out for something the user should decide on first"},
-                "own_copy": {"type": "boolean", "description": "With start: work right away in a separate copy of the project (a git worktree), whose changes the user applies afterwards. Otherwise it works in the same folder, and waits until you have finished"}
+                "own_copy": {"type": "boolean", "description": "With start: work right away in a separate copy of the project (a git worktree), whose changes the user applies afterwards. Otherwise it works in the same folder, and waits until you and the others you started have finished"}
             }},
             "_meta": always
         },
@@ -437,8 +440,9 @@ pub struct Task {
     /// The project folder (a git repo's top folder, else the vault's).
     pub project: PathBuf,
     pub place: Place,
-    /// Start only when no other task is busy in the same folder.
-    pub wait: bool,
+    /// Start once these tasks (their logs) are done. Only its start waits for them: after
+    /// that, it works alongside any others.
+    pub after: Vec<String>,
     pub copy: Option<WorkCopy>,
     pub session: Option<String>,
     pub rounds: Vec<Round>,
@@ -466,7 +470,6 @@ pub struct Task {
     pub seconds: u64,
     /// The message waiting to be sent (while queued or preparing a copy).
     pending: Option<String>,
-    queue_no: u64,
     /// How much of what Claude said has been taken in.
     read: u64,
     /// The folder of its run, from when it's started (or queued) until it's over.
@@ -518,7 +521,7 @@ impl Task {
             status: Status::Draft,
             project,
             place: Place::Project,
-            wait: true,
+            after: Vec::new(),
             copy: None,
             session: None,
             rounds: Vec::new(),
@@ -537,7 +540,6 @@ impl Task {
             started: None,
             seconds: 0,
             pending: None,
-            queue_no: 0,
             read: 0,
             run: None,
             claim: None,
@@ -920,7 +922,7 @@ impl Task {
             out += &format!("- {}\n", s.markdown());
         }
         match self.status {
-            Status::Queued => out += "\n*Waiting for the other task in this folder to finish.*\n",
+            Status::Queued => out += "\n*Waiting for another task to finish.*\n",
             Status::Preparing => out += "\n*Making its own copy of the project…*\n",
             Status::NeedsYou => {
                 out += "\n**Waits for you:**\n";
@@ -1252,7 +1254,6 @@ pub struct Tasks {
     vault_root: PathBuf,
     shared_version: u64,
     copies: Vec<(String, Receiver<Result<WorkCopy, String>>)>,
-    queue_no: u64,
     /// Uses of the app's tools, waiting for the app.
     calls: Vec<ToolCall>,
     pub catalog: Catalog,
@@ -1274,7 +1275,6 @@ impl Tasks {
             vault_root,
             shared_version: 0,
             copies: Vec::new(),
-            queue_no: 0,
             calls: Vec::new(),
             catalog: Catalog::default(),
             asking: None,
@@ -1361,18 +1361,23 @@ impl Tasks {
         persist(t);
     }
 
-    /// Other busy tasks working directly in `folder`.
-    pub fn busy_in(&self, folder: &Path, except: &str) -> Vec<String> {
-        self.tasks
-            .values()
-            .filter(|t| t.path != except && t.status.is_busy() && t.copy.is_none() && t.place == Place::Project && t.folder() == folder)
-            .map(|t| t.title.clone())
-            .collect()
+    /// Busy tasks working directly in `folder`.
+    pub fn busy_in(&self, folder: &Path) -> Vec<&Task> {
+        self.tasks.values().filter(|t| t.status.is_busy() && t.copy.is_none() && t.place == Place::Project && t.folder() == folder).collect()
     }
 
-    /// Whether a task is running right in `folder` (not in a copy).
-    fn running_in(&self, folder: &Path) -> bool {
-        self.tasks.values().any(|t| matches!(t.status, Status::Running | Status::NeedsYou) && t.copy.is_none() && t.project == folder)
+    /// The tasks this one still waits for before it starts.
+    pub fn waits_for(&self, path: &str) -> Vec<&Task> {
+        let Some(t) = self.tasks.get(path) else { return Vec::new() };
+        t.after.iter().filter(|p| *p != path).filter_map(|p| self.tasks.get(p)).filter(|o| o.status.is_busy()).collect()
+    }
+
+    /// Don't wait any longer.
+    pub fn start_now(&mut self, path: &str) {
+        if self.tasks.get(path).is_some_and(|t| t.status == Status::Queued) {
+            self.launch(path);
+            self.refresh_overlay(path);
+        }
     }
 
     pub fn create(&mut self, path: &str, created: String) {
@@ -1434,7 +1439,7 @@ impl Tasks {
         );
         m += context;
         m += &format!(
-            "\n\nOther Claude tasks may be working on this project at the same time. What each one is doing and which files it has changed so far is kept up to date in {}. Read it before you start editing, and again if a build or test fails. Don't edit files another task is changing unless you must, and never \"fix\" errors in files another task is in the middle of editing: say so in your answer instead.\n",
+            "\n\nOther Claude tasks may be working on this project at the same time. What each one is doing and which files it has changed so far is kept up to date in {}. Read it before you start editing, and again if a build or test fails. Don't edit files another task is changing unless you must, and never \"fix\" errors in files another task is in the middle of editing: say so in your answer instead. You also share the programs that are open, such as a Unity Editor or Blender: don't close or restart one, and don't switch its scene or file or start play mode while another task is using it.\n",
             self.shared_file().display()
         );
         if let Some(c) = &t.copy {
@@ -1611,7 +1616,7 @@ impl Tasks {
         Ok(())
     }
 
-    /// Start now, make its copy first, or wait for the folder to be free.
+    /// Start now, make its copy first, or wait for the tasks it comes after.
     fn schedule(&mut self, path: &str) {
         let root = self.vault_root.clone();
         let t = self.tasks.get_mut(path).expect("scheduled tasks exist");
@@ -1629,12 +1634,8 @@ impl Tasks {
             });
             self.copies.push((path.to_owned(), rx));
             self.tasks.get_mut(path).expect("exists").set_status(Status::Preparing);
-        } else if t.wait && t.copy.is_none() && !self.busy_in(&t.project.clone(), path).is_empty() {
-            self.queue_no += 1;
-            let n = self.queue_no;
-            let t = self.tasks.get_mut(path).expect("exists");
-            t.queue_no = n;
-            t.set_status(Status::Queued);
+        } else if t.copy.is_none() && !self.waits_for(path).is_empty() {
+            self.tasks.get_mut(path).expect("exists").set_status(Status::Queued);
         } else {
             self.launch(path);
         }
@@ -1648,6 +1649,7 @@ impl Tasks {
         let shared_dir = self.shared_dir();
         let Some(t) = self.tasks.get_mut(path) else { return };
         let Some(msg) = t.pending.take() else { return };
+        t.after.clear();
         if let Some(p) = t.proc.as_mut().filter(|p| p.listening()) {
             p.user(&msg);
             p.idle = None;
@@ -1692,7 +1694,7 @@ impl Tasks {
         args.extend(t.allowed.iter().cloned());
         let launch = host::Launch { program: launcher.program, args, folder: t.folder().to_path_buf() };
         let (Some(dir), ctx) = (t.run.clone(), self.ctx.clone()) else { return };
-        let run = match Run::start(dir, &launch, move || ctx.request_repaint()) {
+        let run = match Run::start(dir, &launch, move || ctx.request_repaint_after(SHOW_EVERY)) {
             Ok(r) => r,
             Err(e) => {
                 t.fail(e);
@@ -1733,12 +1735,11 @@ impl Tasks {
                 return retire(&mut t); // it had finished; its note says it all
             }
             let ctx = self.ctx.clone();
-            match Run::resume(dir, t.read, move || ctx.request_repaint()) {
+            match Run::resume(dir, t.read, move || ctx.request_repaint_after(SHOW_EVERY)) {
                 Ok(run) => t.proc = Some(Proc { run, idle: (!matches!(status, Status::Running | Status::NeedsYou)).then(Instant::now), stopping: None }),
                 Err(e) => t.fail(e),
             }
         }
-        self.queue_no = self.queue_no.max(t.queue_no);
         t.touch();
         self.put(t);
         if status == Status::Preparing {
@@ -1929,20 +1930,11 @@ impl Tasks {
             }
         }
 
-        // Folders that became free: start the next waiting task there.
-        if self.tasks.values().any(|t| t.status == Status::Queued) {
-            let mut queued: Vec<(u64, String, PathBuf)> = self
-                .tasks
-                .values()
-                .filter(|t| t.status == Status::Queued)
-                .map(|t| (t.queue_no, t.path.clone(), t.project.clone()))
-                .collect();
-            queued.sort();
-            for (_, path, folder) in queued {
-                if !self.running_in(&folder) {
-                    self.launch(&path); // one per folder: the next waits for this one
-                }
-            }
+        // Start what has nothing left to wait for.
+        let queued = self.tasks.values().filter(|t| t.status == Status::Queued);
+        let ready: Vec<String> = queued.filter(|t| self.waits_for(&t.path).is_empty()).map(|t| t.path.clone()).collect();
+        for path in ready {
+            self.launch(&path);
         }
 
         // Cards, notes and the shared file.
@@ -2343,11 +2335,12 @@ mod process_tests {
 
         let mut tasks = Tasks::new(egui::Context::default(), vault.clone());
         assert_eq!(tasks.project(), repo);
-        for (name, place) in [("a", Place::Project), ("b", Place::Project), ("c", Place::OwnCopy)] {
+        for (name, place, after) in [("a", Place::Project, None), ("b", Place::Project, Some("_claude/a.md")), ("c", Place::OwnCopy, None), ("e", Place::Project, None)] {
             let path = format!("_claude/{name}.md");
             tasks.create(&path, "now".into());
             let t = tasks.get_mut(&path).unwrap();
             t.place = place;
+            t.after = after.map(str::to_owned).into_iter().collect();
             t.setup.mode = Mode::Edits; // it asks before running things
             t.results = Some(vault.join("_tasks").join("results").join(name));
             let prompt = format!("Task {name}");
@@ -2356,6 +2349,7 @@ mod process_tests {
         assert_eq!(tasks.get("_claude/a.md").unwrap().status, Status::Running);
         assert_eq!(tasks.get("_claude/b.md").unwrap().status, Status::Queued, "b waits for a");
         assert_eq!(tasks.get("_claude/c.md").unwrap().status, Status::Preparing, "c makes its own copy");
+        assert_eq!(tasks.get("_claude/e.md").unwrap().status, Status::Running, "e runs alongside a");
 
         // Something to add while it works.
         wait_until(&mut tasks, "a to say something", |t| !t.get("_claude/a.md").unwrap().rounds[0].steps.is_empty());
@@ -2379,7 +2373,7 @@ mod process_tests {
         assert!(edit.diff && edit.detail.contains("+edited by the fake task"), "{edit:?}");
 
         // The others may not; b is told what to do instead.
-        for n in ["b", "c"] {
+        for n in ["b", "c", "e"] {
             let path = format!("_claude/{n}.md");
             wait_until(&mut tasks, "the others to ask", |t| t.get(&path).unwrap().status == Status::NeedsYou);
             if n == "b" {
@@ -2420,9 +2414,20 @@ mod process_tests {
         // it's asked something, and closed before it's answered.
         tasks.get_mut("_claude/b.md").unwrap().draft = "TWO more".into();
         tasks.reply("_claude/b.md", "");
-        tasks.get_mut("_claude/a.md").unwrap().draft = "after b".into();
+        tasks.get_mut("_claude/a.md").unwrap().draft = "alongside b".into();
         tasks.reply("_claude/a.md", "");
-        assert_eq!(tasks.get("_claude/a.md").unwrap().status, Status::Queued);
+        assert_eq!(tasks.get("_claude/a.md").unwrap().status, Status::Running, "replies don't wait for other tasks");
+        for (name, after) in [("d", "_claude/b.md"), ("f", "_claude/b.md")] {
+            let path = format!("_claude/{name}.md");
+            tasks.create(&path, "now".into());
+            let t = tasks.get_mut(&path).unwrap();
+            t.after = vec![after.to_owned()];
+            t.setup.allow.push(claude_info::COMMANDS.into());
+            tasks.run(&path, name, name, "(context)", String::new());
+            assert_eq!(tasks.get(&path).unwrap().status, Status::Queued);
+        }
+        tasks.start_now("_claude/f.md");
+        assert_eq!(tasks.get("_claude/f.md").unwrap().status, Status::Running);
         wait_until(&mut tasks, "b to say something", |t| !t.get("_claude/b.md").unwrap().rounds.last().unwrap().steps.is_empty());
         let other = Tasks::new(egui::Context::default(), vault.clone());
         assert!(other.get("_claude/b.md").unwrap().elsewhere, "one window at a time");
@@ -2434,13 +2439,13 @@ mod process_tests {
         assert_eq!((b.status, b.rounds.last().unwrap().prompt.as_str(), b.elsewhere), (Status::Running, "TWO more", false));
         assert!(b.rounds.iter().flat_map(|r| &r.steps).any(|s| s.diff), "diffs are still there");
         wait_until(&mut tasks, "both questions", |t| t.get("_claude/b.md").unwrap().asks.len() == 2);
-        assert_eq!(tasks.get("_claude/a.md").unwrap().status, Status::Queued, "it still waits for b");
+        assert_eq!(tasks.get("_claude/d.md").unwrap().status, Status::Queued, "it still waits for b");
         tasks.allow_waiting("_claude/b.md", &Answer::Once);
         wait_until(&mut tasks, "b to ask about building", |t| t.get("_claude/b.md").unwrap().status == Status::NeedsYou);
         let ask = tasks.get("_claude/b.md").unwrap().asks[0].id.clone();
         tasks.answer("_claude/b.md", &ask, Answer::Kit(claude_info::COMMANDS.into()));
-        wait_until(&mut tasks, "b and then a to finish", |t| t.busy().next().is_none());
-        for n in ["a", "b"] {
+        wait_until(&mut tasks, "b and then d to finish", |t| t.busy().next().is_none());
+        for n in ["a", "b", "d", "f"] {
             let t = tasks.get(&format!("_claude/{n}.md")).unwrap();
             assert_eq!(t.rounds.last().unwrap().result.as_deref(), Some("Built it. Everything passes."), "{n}: {:?}", t.error);
         }
@@ -2471,7 +2476,7 @@ mod process_tests {
         assert_eq!(c.folder(), copy.path);
         assert_eq!(std::fs::read_to_string(copy.path.join("Docs").join("Home.md")).unwrap().replace("\r\n", "\n"), "home, edited\n");
         let before = std::fs::read_to_string(repo.join("fake_output.txt")).unwrap();
-        assert_eq!(before.lines().count(), 8, "a (five times) and b (three times) wrote here, c didn't");
+        assert_eq!(before.lines().count(), 11, "a (five times), b (three times), d, e and f wrote here, c didn't");
         // c made the same new file in its copy, so applying is refused and changes nothing.
         let err = tasks.apply("_claude/c.md").unwrap_err();
         assert!(err.contains("don't apply cleanly"), "{err}");
@@ -2487,8 +2492,8 @@ mod process_tests {
         assert_eq!(std::fs::read_to_string(vault.join("Home.md")).unwrap(), "home, edited\n", "the user's edit is untouched");
 
         // Nothing of the runs is left once they're over.
-        for p in ["_claude/a.md", "_claude/b.md", "_claude/c.md"] {
-            tasks.forget(p);
+        for n in ["a", "b", "c", "d", "e", "f"] {
+            tasks.forget(&format!("_claude/{n}.md"));
         }
         drop(tasks);
         host::sweep(&vault);
