@@ -1,10 +1,18 @@
 // Hide the console window on Windows release builds.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(not(target_arch = "wasm32"))]
+mod alerts;
 mod app;
 mod canvas;
 #[cfg(not(target_arch = "wasm32"))]
+mod chat;
+#[cfg(not(target_arch = "wasm32"))]
+mod chat_bar;
+#[cfg(not(target_arch = "wasm32"))]
 mod claude;
+#[cfg(not(target_arch = "wasm32"))]
+mod claude_info;
 #[cfg(not(target_arch = "wasm32"))]
 mod claude_ui;
 mod editor;
@@ -14,6 +22,8 @@ mod fonts;
 mod github;
 #[cfg(not(target_arch = "wasm32"))]
 mod github_ui;
+#[cfg(not(target_arch = "wasm32"))]
+mod host;
 mod images;
 mod markdown;
 mod media;
@@ -34,6 +44,8 @@ mod text_cache;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod ui_tests;
 #[cfg(not(target_arch = "wasm32"))]
+mod update;
+#[cfg(not(target_arch = "wasm32"))]
 mod watch;
 mod welcome;
 
@@ -52,6 +64,9 @@ fn load_config() -> AppConfig {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn save_config(config: &AppConfig) {
+    if cfg!(test) {
+        return; // tests have no business with the user's settings
+    }
     let path = config_path();
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
@@ -65,8 +80,17 @@ pub fn save_config(config: &AppConfig) {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn main() -> eframe::Result {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|a| a == host::FLAG) {
+        if let Some(dir) = args.next() {
+            host::run(std::path::Path::new(&dir));
+        }
+        return Ok(());
+    }
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info,wgpu=warn,naga=warn"))
         .init();
+
+    update::step_aside();
 
     // Which folder to open: WORKSPACE_VAULT, else the last one, else a starter vault.
     let mut config = load_config();
@@ -101,16 +125,21 @@ fn main() -> eframe::Result {
         renderer: eframe::Renderer::Wgpu,
         ..Default::default()
     };
-    eframe::run_native(
+    let ended = eframe::run_native(
         "Workspace",
         options,
         Box::new(|cc| {
             if let Ok(defs) = fonts.join() {
                 cc.egui_ctx.set_fonts(defs);
             }
-            Ok(Box::new(app::WorkspaceApp::new(cc, Box::new(storage), name, config)))
+            let mut app = app::WorkspaceApp::new(cc, Box::new(storage), name, config);
+            let ctx = cc.egui_ctx.clone();
+            app.update_ready = update::watch(move || ctx.request_repaint());
+            Ok(Box::new(app))
         }),
-    )
+    );
+    update::restart_if_asked();
+    ended
 }
 
 #[cfg(target_arch = "wasm32")]

@@ -1,25 +1,29 @@
 //! The app side of Claude working on tasks: starting it, what it gets told about the
-//! things a task refers to, its controls in the side panel, and saving its log.
+//! things a task refers to, the tools it gets for the user's tasks, and saving its log.
 
-use board_core::{Rect, Storage, V2, WidgetId, WidgetKind, links::find_wikilinks, storage::stem};
+use board_core::{Rect, V2, WidgetId, WidgetKind, links::find_wikilinks, storage::stem};
 use eframe::egui::{self, Color32, RichText};
 
 use crate::app::{Action, Stage, TaskSeed, View, WorkspaceApp};
-use crate::claude::{self, Place, Status, TASK_DIR, Tasks};
+use crate::claude::{self, Answer, Place, Status, TASK_DIR, Tasks, ToolCall};
+use crate::claude_info::{Mode, Setup};
 use crate::tasks;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ClaudeCmd {
     Reply,
-    Allow,
-    Deny,
+    /// To something it asked (by id).
+    Answer(String, Answer),
+    /// To everything it's asking to do.
+    AllowWaiting(Answer),
+    Setup(Setup),
     Stop,
     Apply,
     Discard,
 }
 
 /// How the next run works, chosen before it starts.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RunOptions {
     pub place: Place,
     pub wait: bool,
@@ -30,6 +34,12 @@ impl Default for RunOptions {
         Self { place: Place::Project, wait: true }
     }
 }
+
+/// Tasks that Claude starts can start tasks themselves, but no deeper than this, so a
+/// misunderstanding can't keep multiplying.
+const MAX_DEPTH: usize = 2;
+/// And one conversation starts at most this many.
+const MAX_STARTED: usize = 6;
 
 /// At most this many linked notes and images are described.
 const MAX_LINKED: usize = 20;
@@ -85,6 +95,11 @@ impl WorkspaceApp {
 
     /// Hand a task to Claude: its title and description are the prompt.
     pub fn run_task(&mut self, path: &str) {
+        self.run_task_with(path, self.claude_opts, self.config.claude.clone());
+        self.task_details = false; // show the conversation
+    }
+
+    fn run_task_with(&mut self, path: &str, opts: RunOptions, setup: Setup) {
         self.flush();
         let Some(text) = self.vault.read_text(path, &*self.storage) else {
             return self.notify(format!("{path} doesn't exist"));
@@ -102,10 +117,10 @@ impl WorkspaceApp {
         let full_results = self.full_path(&results);
 
         self.claude.create(&log, now_utc());
-        let opts = self.claude_opts;
         if let Some(t) = self.claude.get_mut(&log) {
             (t.place, t.wait, t.results) = (opts.place, opts.wait, Some(full_results));
             t.title = card.title.clone();
+            t.setup = setup;
         }
         let first = self.claude.get(&log).map(|t| t.note_markdown()).unwrap_or_default();
         if let Err(e) = self.vault.create_file(&log, first.as_bytes(), &mut *self.storage) {
@@ -132,8 +147,113 @@ impl WorkspaceApp {
         }
         let prompt = format!("{}\n\n{body}", card.title);
         self.claude.run(&log, &card.title, &prompt, &format!("{linked}{refs}"), note.join(", "));
-        self.claude_seen.insert(log.clone(), Status::Queued);
+        self.claude_seen.insert(log, Status::Queued);
         self.poll_logs();
+    }
+
+    /// The task whose conversation `log` is.
+    fn task_of(&mut self, log: &str) -> Option<tasks::Card> {
+        self.task_cards().into_iter().find(|c| c.claude.as_deref() == Some(log))
+    }
+
+    /// Claude using one of the app's tools.
+    fn claude_tool(&mut self, c: &ToolCall) -> Result<String, String> {
+        let text = |k: &str| c.args[k].as_str().unwrap_or("").trim().to_owned();
+        let flag = |k: &str| c.args[k].as_bool().unwrap_or(false);
+        match c.name.as_str() {
+            "create_task" => {
+                let title = text("title");
+                if title.is_empty() {
+                    return Err("It needs a title.".into());
+                }
+                let parent = self.task_of(&c.log);
+                let path = self.create_task(&TaskSeed { title: title.clone(), body: text("description") }).ok_or("The app couldn't create the task's file.")?;
+                if let Some(p) = &parent {
+                    self.edit_task(&path, |t| tasks::set_prop(t, "parent", Some(&tasks::link_prop(&p.path))));
+                }
+                if let Some(p) = c.args["priority"].as_u64().filter(|p| (1..=3).contains(p)) {
+                    self.set_priority(&path, Some(p as u8));
+                }
+                let made = format!("Added \"{title}\" to the user's tasks ({path}).");
+                if !flag("start") {
+                    self.notify(format!("Claude added a task: \"{title}\""));
+                    return Ok(format!("{made} Nobody is working on it yet."));
+                }
+                if let Some(why) = parent.as_ref().and_then(|p| self.why_not_start(p)) {
+                    self.notify(format!("Claude added a task: \"{title}\""));
+                    return Ok(format!("{made} It was NOT started: {why} The user can start it."));
+                }
+                let own = flag("own_copy");
+                // It may do what this one may. (It has no use for a plan nobody asked for.)
+                let mut setup = self.claude.get(&c.log).map_or_else(|| self.config.claude.clone(), |t| t.setup.clone());
+                if setup.mode == Mode::Plan {
+                    setup.mode = Mode::Edits;
+                }
+                self.run_task_with(&path, RunOptions { place: if own { Place::OwnCopy } else { Place::Project }, wait: true }, setup);
+                self.notify(format!("Claude split off a task: \"{title}\""));
+                let how = if own {
+                    "Another Claude is starting on it now, in its own copy of the project. Its changes aren't in this folder until the user applies them."
+                } else {
+                    "Another Claude starts on it in this same folder once you have finished, so don't wait for it."
+                };
+                Ok(format!("{made} {how}"))
+            }
+            "list_tasks" => {
+                let cards = self.task_cards();
+                let lines: Vec<String> = cards
+                    .iter()
+                    .map(|t| {
+                        let run = t.claude.as_ref().and_then(|l| self.claude.get(l)).map_or(String::new(), |r| format!(", Claude: {}", r.status.label().to_lowercase()));
+                        let part = t.parent.as_ref().map_or(String::new(), |p| format!(", part of {p}"));
+                        let priority = t.priority.map_or(String::new(), |p| format!(", priority {p}"));
+                        format!("- {} ({}): {}{priority}{run}{part}", t.title, t.path, t.stage.label())
+                    })
+                    .collect();
+                Ok(if lines.is_empty() { "There are no tasks.".into() } else { lines.join("\n") })
+            }
+            "read_task" => {
+                let want = text("task");
+                let card = self.task_cards().into_iter().find(|t| t.path == want || t.title.eq_ignore_ascii_case(&want)).ok_or(format!("There's no task \"{want}\"."))?;
+                let note = self.vault.read_text(&card.path, &*self.storage).unwrap_or_default();
+                let mut out = format!("# {} ({}), {}\n\n{}", card.title, card.path, card.stage.label(), tasks::body(&note));
+                if let Some(log) = &card.claude {
+                    self.load_log(log);
+                    if let Some(t) = self.claude.get(log) {
+                        out += &format!("\n\n---\nClaude: {}", t.status.label().to_lowercase());
+                        if let Some(r) = t.rounds.iter().rev().find_map(|r| r.result.as_ref()) {
+                            out += &format!("\nLast answer:\n{}", clip(r, 6000));
+                        }
+                        if !t.changed.is_empty() {
+                            out += &format!("\nChanged files: {}", t.changed.iter().cloned().collect::<Vec<_>>().join(", "));
+                        }
+                        if t.copy.is_some() {
+                            out += &format!("\nThese changes are only in its own copy, {}.", t.folder().display());
+                        }
+                    }
+                }
+                Ok(out)
+            }
+            other => Err(format!("There's no tool called {other}.")),
+        }
+    }
+
+    /// A reason for the task `parent` not to start another one.
+    pub fn why_not_start(&mut self, parent: &tasks::Card) -> Option<&'static str> {
+        let cards = self.task_cards();
+        let mut depth = 0;
+        let mut up = parent.parent.clone();
+        while let Some(p) = up.filter(|_| depth < MAX_DEPTH) {
+            depth += 1;
+            up = cards.iter().find(|c| c.path == p).and_then(|c| c.parent.clone());
+        }
+        let started = cards.iter().filter(|c| c.parent.as_deref() == Some(parent.path.as_str()) && c.claude.is_some()).count();
+        if depth >= MAX_DEPTH {
+            Some("this task was itself split off from a split-off task, and it stops there.")
+        } else if started >= MAX_STARTED {
+            Some("you have started as many as one conversation can.")
+        } else {
+            None
+        }
     }
 
     /// The notes (in full) and images that `[[links]]` in a task's description point at.
@@ -169,7 +289,15 @@ impl WorkspaceApp {
         (out, seen.len())
     }
 
+    /// What was going on when the app was last open goes on.
+    pub fn meet_claude(&mut self) {
+        self.claude_seen = self.claude.busy().map(|(p, s)| (p.to_owned(), s)).collect();
+    }
+
     pub fn claude_command(&mut self, path: String, cmd: ClaudeCmd) {
+        if self.claude.get(&path).is_some_and(|t| t.elsewhere) {
+            return self.notify("This is open in another window of the app. Close that one to go on here.");
+        }
         match cmd {
             ClaudeCmd::Reply => {
                 let text = self.claude.get(&path).map(|t| t.draft.clone()).unwrap_or_default();
@@ -177,13 +305,19 @@ impl WorkspaceApp {
                 let (refs, _) = self.refs_context(&text, &path);
                 let (linked, _) = self.linked_context(&text, &path);
                 self.claude.reply(&path, &format!("{linked}{refs}"));
-                self.claude_seen.insert(path, Status::Queued);
+                // Back from review, if it was there.
+                if let Some(c) = self.task_of(&path).filter(|c| c.stage == Stage::Review) {
+                    self.move_task(&c.path, Stage::Doing, None);
+                }
             }
-            ClaudeCmd::Allow => {
-                self.claude.allow(&path);
-                self.claude_seen.insert(path, Status::Queued);
+            ClaudeCmd::Answer(ask, a) => self.claude.answer(&path, &ask, a),
+            ClaudeCmd::AllowWaiting(a) => self.claude.allow_waiting(&path, &a),
+            ClaudeCmd::Setup(s) => {
+                // The next task starts the same way.
+                self.config.claude = s.clone();
+                crate::save_config(&self.config);
+                self.claude.set_setup(&path, s);
             }
-            ClaudeCmd::Deny => self.claude.deny(&path),
             ClaudeCmd::Stop => self.claude.stop(&path),
             ClaudeCmd::Apply => match self.claude.apply(&path) {
                 Ok(msg) => self.notify(msg),
@@ -201,7 +335,17 @@ impl WorkspaceApp {
     /// with them. Called every frame.
     pub fn poll_claude(&mut self, ctx: &egui::Context) {
         self.poll_logs();
+        for c in self.claude.take_calls() {
+            let answer = self.claude_tool(&c);
+            self.claude.answer_tool(&c, answer);
+        }
         let mut ended = Vec::new();
+        for (log, now) in self.claude.busy() {
+            let seen = self.claude_seen.entry(log.to_owned()).or_insert(Status::Queued);
+            if now == Status::NeedsYou && *seen != now {
+                ended.push((log.to_owned(), now));
+            }
+        }
         self.claude_seen.retain(|log, seen| {
             let Some(now) = self.claude.get(log).map(|t| t.status) else { return false };
             if seen.is_busy() && !now.is_busy() {
@@ -211,22 +355,36 @@ impl WorkspaceApp {
             now.is_busy()
         });
         for (log, status) in ended {
-            let Some(card) = self.task_cards().into_iter().find(|c| c.claude.as_deref() == Some(log.as_str())) else { continue };
-            match status {
-                Status::Done => {
-                    if card.stage == Stage::Doing {
-                        self.move_task(&card.path, Stage::Review, None);
-                    }
-                    self.notify(format!("Claude finished \"{}\": have a look", card.title));
-                }
-                Status::NeedsYou => self.notify(format!("Claude needs you on \"{}\"", card.title)),
-                Status::Failed => self.notify(format!("Claude couldn't do \"{}\"", card.title)),
-                _ => {}
+            let Some(card) = self.task_of(&log) else { continue };
+            if !status.is_busy()
+                && let Some(parent) = card.parent.as_ref().and_then(|p| self.task_cards().into_iter().find(|c| c.path == *p)).and_then(|c| c.claude)
+            {
+                self.tell_parent(&parent, &log, &card, status);
+            }
+            if status == Status::Done && card.stage == Stage::Doing {
+                self.move_task(&card.path, Stage::Review, None);
+            }
+            if matches!(status, Status::Done | Status::NeedsYou | Status::Failed) {
+                self.alert(ctx, &card.path, &log, &card.title, status);
             }
         }
-        if self.claude.any_busy() {
+        if self.claude.busy().next().is_some() {
             ctx.request_repaint_after(std::time::Duration::from_secs(1));
         }
+    }
+
+    /// A task that Claude split off has ended: let it know, if it's still at work.
+    fn tell_parent(&mut self, parent: &str, log: &str, card: &tasks::Card, status: Status) {
+        let Some(t) = self.claude.get(log) else { return };
+        let last = t.rounds.last().and_then(|r| r.result.as_deref()).unwrap_or("");
+        let copy = if t.copy.is_some() { " Its changes are in its own copy; the user applies them." } else { "" };
+        let text = format!(
+            "(From the app, not the user.) The task you split off, \"{}\", has ended: {}.{copy}\n\n{}",
+            card.title,
+            status.label().to_lowercase(),
+            clip(last, 2000)
+        );
+        self.claude.tell(parent, &format!("\"{}\" ended: {}", card.title, status.label().to_lowercase()), &text);
     }
 
     fn poll_logs(&mut self) {
@@ -395,98 +553,8 @@ impl WorkspaceApp {
     }
 }
 
-/// The controls of one run, in the side panel.
-pub fn panel(ui: &mut egui::Ui, tasks: &mut Tasks, storage: &dyn Storage, path: &str, actions: &mut Vec<Action>) {
-    if tasks.get(path).is_none()
-        && let Some(bytes) = storage.read(path)
-    {
-        tasks.load(path, &String::from_utf8_lossy(&bytes));
-    }
-    let Some(t) = tasks.get(path) else {
-        ui.label(RichText::new("Claude's log of this is missing.").weak());
-        return;
-    };
-    let cmd = |c: ClaudeCmd| Action::Claude { path: path.to_owned(), cmd: c };
-    let status = t.status;
-
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(format!("● {}", status.label())).color(status.color()).strong());
-        let s = t.elapsed();
-        if s > 0 {
-            ui.label(RichText::new(format!("{}:{:02}", s / 60, s % 60)).weak());
-        }
-    });
-    if !t.rounds.is_empty() {
-        ui.label(RichText::new(&t.title).strong());
-    }
-    ui.add_space(4.0);
-
-    if let Some(e) = &t.error {
-        ui.label(RichText::new(e).color(Color32::from_rgb(240, 150, 130)));
-        ui.add_space(4.0);
-    }
-
-    match status {
-        Status::Draft => {
-            // From before tasks had a tab of their own.
-            let draft = t.draft.trim().to_owned();
-            ui.label(RichText::new("This one was never started. Tasks have their own tab now.").weak());
-            if ui.button("Make a task from it").clicked() {
-                let (title, body) = crate::editor::title_and_body(&draft);
-                actions.push(Action::MakeTask(TaskSeed { title, body }));
-            }
-        }
-        Status::Preparing | Status::Queued | Status::Running => {
-            if status == Status::Queued {
-                ui.label(RichText::new("Waiting for the task already working in this folder.").weak());
-            }
-            if ui.button("Stop").clicked() {
-                actions.push(cmd(ClaudeCmd::Stop));
-            }
-        }
-        Status::NeedsYou => {
-            ui.label("It wants to:");
-            for d in &t.denied {
-                ui.label(RichText::new(format!("{}  {}", d.tool, d.detail)).monospace());
-            }
-            ui.horizontal(|ui| {
-                if ui.button(RichText::new("Allow and carry on").strong()).clicked() {
-                    actions.push(cmd(ClaudeCmd::Allow));
-                }
-                if ui.button("Don't allow").clicked() {
-                    actions.push(cmd(ClaudeCmd::Deny));
-                }
-            });
-            ui.label(RichText::new("Allowing covers exactly this, for the rest of this conversation.").weak().small());
-        }
-        Status::Done | Status::Failed | Status::Stopped => {
-            let has_copy = t.copy.is_some();
-            let can_reply = t.session.is_some();
-            let t = tasks.get_mut(path).expect("checked");
-            if has_copy {
-                ui.label(RichText::new("These changes are in the task's own copy, not in the project yet.").color(Color32::from_rgb(240, 190, 90)));
-                ui.horizontal(|ui| {
-                    if ui.button(RichText::new("Apply to project").strong()).on_hover_text("Adds them to the project as uncommitted changes, then removes the copy").clicked() {
-                        actions.push(cmd(ClaudeCmd::Apply));
-                    }
-                    if ui.button("Discard copy").clicked() {
-                        actions.push(cmd(ClaudeCmd::Discard));
-                    }
-                });
-                ui.add_space(6.0);
-            }
-            if can_reply {
-                ui.label("Reply");
-                prompt_box(ui, path, &mut t.draft, "Carry on in the same conversation", 3);
-                if ui.add_enabled(!t.draft.trim().is_empty(), egui::Button::new("Send")).clicked() {
-                    actions.push(cmd(ClaudeCmd::Reply));
-                }
-            }
-        }
-    }
-
-    let Some(t) = tasks.get(path) else { return };
-    ui.add_space(10.0);
+/// Where a run works, what it changed and may do.
+pub fn run_info(ui: &mut egui::Ui, t: &claude::Task, actions: &mut Vec<Action>) {
     egui::Grid::new("claude-info").num_columns(2).spacing([8.0, 3.0]).show(ui, |ui| {
         ui.label(RichText::new("Folder").weak());
         ui.label(RichText::new(t.folder().display().to_string()).small());
@@ -509,15 +577,15 @@ pub fn panel(ui: &mut egui::Ui, tasks: &mut Tasks, storage: &dyn Storage, path: 
             ui.label(RichText::new(f).monospace().small());
         }
     }
-    ui.add_space(8.0);
-    if ui.button("Open log").clicked() {
-        actions.push(Action::Open(path.to_owned()));
+    ui.add_space(6.0);
+    if ui.button("Open log").on_hover_text("The conversation as a note").clicked() {
+        actions.push(Action::Open(t.path.clone()));
     }
 }
 
 /// A prompt or reply box that shows board references as their name in purple,
 /// with the link itself small and dim.
-fn prompt_box(ui: &mut egui::Ui, path: &str, text: &mut String, hint: &str, rows: usize) {
+pub fn prompt_box(ui: &mut egui::Ui, path: &str, text: &mut String, hint: &str, rows: usize) {
     let id = prompt_id(path);
     let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap: f32| {
         let text = buf.as_str();
@@ -539,11 +607,13 @@ fn prompt_box(ui: &mut egui::Ui, path: &str, text: &mut String, hint: &str, rows
         job.wrap.max_width = wrap;
         ui.painter().layout_job(job)
     };
+    let command = text.starts_with('/'); // Tab completes it
     ui.add(
         egui::TextEdit::multiline(text)
             .id(id)
             .hint_text(hint)
             .desired_rows(rows)
+            .lock_focus(command)
             .desired_width(f32::INFINITY)
             .layouter(&mut layouter),
     );
@@ -555,7 +625,7 @@ pub fn run_options(ui: &mut egui::Ui, tasks: &Tasks, opts: &mut RunOptions) {
     ui.label("Work in");
     ui.radio_value(&mut opts.place, Place::Project, "The project").on_hover_text(project.display().to_string());
     ui.radio_value(&mut opts.place, Place::OwnCopy, "Its own copy")
-        .on_hover_text("A git worktree on its own branch, made from your project as it is now. You apply its changes when you're happy with them.");
+        .on_hover_text("A git worktree on its own branch, made from your project as it is now. You apply its changes when you're happy with them. An open Unity Editor stays on your project, not on the copy.");
     if opts.place == Place::OwnCopy {
         ui.label(
             RichText::new("Makes a full checkout of the repo next to it, which can take a while for a big project. New files you haven't added to git aren't copied. Unity won't see the changes until you apply them.")

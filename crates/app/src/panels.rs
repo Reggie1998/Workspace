@@ -424,10 +424,13 @@ impl WorkspaceApp {
 
     pub fn inspector(&mut self, ui: &mut egui::Ui) {
         ui.add_space(6.0);
+        if matches!(self.view, View::Task(_)) {
+            return self.task_inspector(ui); // scrolls its parts itself
+        }
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match self.view.clone() {
             View::Note(_) => self.note_inspector(ui),
             View::Board(_) => self.board_inspector(ui),
-            View::Task(_) => self.task_inspector(ui),
+            View::Task(_) => {}
             View::Image(p) | View::File(p) => {
                 heading(ui, "FILE");
                 ui.label(&p);
@@ -535,10 +538,11 @@ impl WorkspaceApp {
         if let WidgetKind::File { path, .. } = &original.kind
             && crate::claude::is_task_path(path)
         {
-            heading(ui, "CLAUDE'S LOG");
+            let path = path.clone();
+            heading(ui, "CLAUDE");
             ui.separator();
-            crate::claude_ui::panel(ui, &mut self.claude, &*self.storage, path, &mut actions);
-            ui.add_space(10.0);
+            let size = egui::vec2(ui.available_width(), (self.canvas_rect.height() - 90.0).max(260.0));
+            ui.allocate_ui(size, |ui| self.chat(ui, &path));
             if ui.button("Remove from board").on_hover_text("The log note stays").clicked() {
                 actions.push(Action::Delete(original.id));
             }
@@ -692,6 +696,13 @@ impl WorkspaceApp {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("Search").on_hover_text("Find a file (Ctrl+O)").clicked() {
                     self.actions.push(Action::QuickSwitcher);
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                if self.update_ready.load(std::sync::atomic::Ordering::Relaxed) {
+                    let b = egui::Button::new(RichText::new("Update the app").strong()).fill(Color32::from_rgb(45, 85, 140));
+                    if ui.add(b).on_hover_text("There's a new version. The window closes and comes back; Claude works on meanwhile.").clicked() {
+                        self.actions.push(Action::Update);
+                    }
                 }
                 if self.current_board().is_some() {
                     ui.separator();
