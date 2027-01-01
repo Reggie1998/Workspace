@@ -22,6 +22,62 @@ pub struct PendingImport {
     pub paste: bool,
 }
 
+/// A coarse sample of an image's pixels. Used to recognise an image this app copied
+/// when it comes back as a paste, so the same file is placed instead of a duplicate.
+#[derive(Clone, Debug)]
+pub struct Fingerprint {
+    pub size: [usize; 2],
+    samples: Vec<[u8; 4]>,
+}
+
+impl Fingerprint {
+    const GRID: usize = 9;
+
+    fn sample(size: [usize; 2], px: impl Fn(usize) -> [u8; 4]) -> Self {
+        let [w, h] = size;
+        let mut samples = Vec::new();
+        if w > 0 && h > 0 {
+            for gy in 0..Self::GRID {
+                for gx in 0..Self::GRID {
+                    let x = (gx * 2 + 1) * w / (Self::GRID * 2);
+                    let y = (gy * 2 + 1) * h / (Self::GRID * 2);
+                    samples.push(px(y * w + x));
+                }
+            }
+        }
+        Self { size, samples }
+    }
+
+    /// From unmultiplied RGBA bytes.
+    pub fn of_rgba(size: [usize; 2], rgba: &[u8]) -> Self {
+        Self::sample(size, |i| rgba[i * 4..i * 4 + 4].try_into().unwrap_or([0; 4]))
+    }
+
+    pub fn of_color_image(img: &ColorImage) -> Self {
+        let px = img.pixels();
+        Self::sample(img.resolution(), |i| px[i].to_srgba_unmultiplied())
+    }
+
+    /// From encoded image bytes (decodes the whole image).
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub fn of_bytes(bytes: &[u8]) -> Option<Self> {
+        let rgba = image::load_from_memory(bytes).ok()?.to_rgba8();
+        Some(Self::of_rgba([rgba.width() as usize, rgba.height() as usize], rgba.as_raw()))
+    }
+
+    /// Same image, allowing for the small colour changes a trip through the clipboard
+    /// can make (premultiplied alpha, colour profiles).
+    pub fn matches(&self, other: &Self) -> bool {
+        self.size == other.size
+            && !self.samples.is_empty()
+            && self.samples.iter().zip(&other.samples).all(|(a, b)| {
+                let near = |i: usize| a[i].abs_diff(b[i]) <= 6;
+                // Faint pixels lose colour precision; only compare their alpha.
+                near(3) && (a[3] < 64 || (near(0) && near(1) && near(2)))
+            })
+    }
+}
+
 pub fn image_size(bytes: &[u8]) -> Option<(u32, u32)> {
     image::ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
@@ -141,5 +197,73 @@ impl TextureCache {
             Entry::Ready { last_used, .. } => *last_used + idle >= frame,
             Entry::Failed => true,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A gradient with some see-through pixels.
+    fn sample_rgba(w: usize, h: usize) -> Vec<u8> {
+        let mut v = Vec::with_capacity(w * h * 4);
+        for y in 0..h {
+            for x in 0..w {
+                let a = if x < w / 4 { 40 } else if x < w / 2 { 160 } else { 255 };
+                v.extend_from_slice(&[(x * 255 / w) as u8, (y * 255 / h) as u8, 90, a]);
+            }
+        }
+        v
+    }
+
+    #[test]
+    fn fingerprint_survives_egui_premultiplied_round_trip() {
+        let (w, h) = (300, 200);
+        let rgba = sample_rgba(w, h);
+        let print = Fingerprint::of_rgba([w, h], &rgba);
+        let img = ColorImage::from_rgba_unmultiplied([w, h], &rgba);
+        assert!(print.matches(&Fingerprint::of_color_image(&img)));
+        // Through PNG, as a web paste arrives.
+        let png = crate::media::encode_png(&img).unwrap();
+        assert!(print.matches(&Fingerprint::of_bytes(&png).unwrap()));
+    }
+
+    #[test]
+    fn fingerprint_tells_images_apart() {
+        let rgba = sample_rgba(300, 200);
+        let print = Fingerprint::of_rgba([300, 200], &rgba);
+        let mut other = rgba.clone();
+        for px in other.chunks_mut(4) {
+            px[2] = 200;
+        }
+        assert!(!print.matches(&Fingerprint::of_rgba([300, 200], &other)));
+        assert!(!print.matches(&Fingerprint::of_rgba([200, 300], &rgba)));
+    }
+
+    /// Copies an image through the real system clipboard the way egui does on Ctrl+C,
+    /// reads it back the way egui does on Ctrl+V, and checks it's recognised. Restores
+    /// any text that was on the clipboard. Run with `cargo test -- --ignored`.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    #[ignore = "uses the system clipboard"]
+    fn system_clipboard_round_trip() {
+        let (w, h) = (300, 200);
+        let rgba = sample_rgba(w, h);
+        let print = Fingerprint::of_rgba([w, h], &rgba);
+        let img = ColorImage::from_rgba_unmultiplied([w, h], &rgba);
+
+        let mut cb = arboard::Clipboard::new().unwrap();
+        let saved = cb.get_text().ok();
+        let bytes: Vec<u8> = img.pixels().iter().flat_map(|p| p.to_srgba_unmultiplied()).collect();
+        cb.set_image(arboard::ImageData { width: w, height: h, bytes: bytes.into() }).unwrap();
+        let back = cb.get_image().unwrap();
+        // Other apps see a plain image: no text alongside it.
+        let has_text = cb.get_text().is_ok();
+        if let Some(t) = saved {
+            let _ = cb.set_text(t);
+        }
+        assert!(!has_text);
+        let pasted = ColorImage::from_rgba_unmultiplied([back.width, back.height], &back.bytes);
+        assert!(print.matches(&Fingerprint::of_color_image(&pasted)));
     }
 }

@@ -7,10 +7,11 @@ use board_core::{
 use eframe::egui::{self, Color32};
 use web_time::{Duration, Instant};
 
-use crate::images::{PendingImport, TextureCache, image_size};
+use crate::images::{Fingerprint, PendingImport, TextureCache, image_size};
 use crate::markdown::RunCache;
 use crate::notes::{NoteCache, NotePage};
 use crate::render::{DrawStats, Handle};
+pub use crate::tasks::{Stage, TaskSeed};
 
 /// How often board edits are flushed to disk.
 const SAVE_EVERY: Duration = Duration::from_millis(1500);
@@ -42,15 +43,42 @@ pub enum View {
     Note(String),
     Image(String),
     File(String),
+    /// Every task, by stage.
+    Tasks,
+    Task(String),
 }
 
 impl View {
     pub fn path(&self) -> Option<&str> {
         match self {
-            View::Empty => None,
-            View::Board(p) | View::Note(p) | View::Image(p) | View::File(p) => Some(p),
+            View::Empty | View::Tasks => None,
+            View::Board(p) | View::Note(p) | View::Image(p) | View::File(p) | View::Task(p) => Some(p),
         }
     }
+
+    pub fn in_tasks(&self) -> bool {
+        matches!(self, View::Tasks | View::Task(_))
+    }
+}
+
+/// Something put on a canvas from elsewhere.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CanvasItem {
+    File(String),
+    /// Markdown, as a card of its own.
+    Card(String),
+    Image(String),
+}
+
+/// Where an image that arrived goes.
+enum ImageTarget {
+    Board,
+    Note,
+    /// One side of a task's before and after.
+    Result(usize, crate::results::Part),
+    /// The message to Claude being typed.
+    #[cfg(not(target_arch = "wasm32"))]
+    Prompt(String),
 }
 
 pub enum Drag {
@@ -113,7 +141,8 @@ pub enum Action {
     Edit(WidgetId),
     BringToFront(WidgetId),
     FitView,
-    ToggleEdit,
+    /// Switch the open note between its page and its plain text.
+    ToggleSource,
     NewNote(String),
     NewBoard(String),
     Dialog(Dialog),
@@ -124,10 +153,48 @@ pub enum Action {
     OpenVault(String),
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     Reveal(String),
+    /// Put a file's or folder's full path on the clipboard.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    CopyPath(String),
     /// Add (`on`) or remove a bookmark of a file or folder.
     Bookmark { path: String, on: bool },
     /// Unfold a folder and its parents in the file tree.
     ShowFolder(String),
+    /// Copy an item to the system clipboard: an image as an image, a card or text as text.
+    CopyWidget(WidgetId),
+    /// Move a file or folder into `dir` (dragged in the file tree), just before `before`.
+    MoveItem { path: String, dir: String, before: Option<String> },
+    /// Sort a folder's entries by name again.
+    ClearOrder(String),
+    /// Put something on a board (`None`: a new one) without leaving the page.
+    ToCanvas { item: CanvasItem, board: Option<String> },
+    CopyImage(String),
+    CopyText(String),
+    ShowTasks,
+    /// Back to the note or board that was open before the tasks.
+    ShowDocs,
+    /// A new task, opened to add to.
+    MakeTask(TaskSeed),
+    /// A new task about an item on the board.
+    TaskFrom(WidgetId),
+    /// A new task by name, at the top of its stage.
+    AddTask(String),
+    MoveTask { path: String, stage: Stage, order: Option<f64> },
+    /// Name a task's file after its title.
+    FitTaskName(String),
+    /// Let Claude work on a task.
+    #[cfg(not(target_arch = "wasm32"))]
+    RunTask(String),
+    #[cfg(not(target_arch = "wasm32"))]
+    Github(crate::github_ui::GhCmd),
+    #[cfg(not(target_arch = "wasm32"))]
+    Claude { path: String, cmd: crate::claude_ui::ClaudeCmd },
+    /// Copy a reference to an item (`None`: to what's on screen), to paste into a task.
+    #[cfg(not(target_arch = "wasm32"))]
+    CopyClaudeRef(Option<WidgetId>),
+    /// Add a reference to an item (`None`: to what's on screen) to a task's description.
+    #[cfg(not(target_arch = "wasm32"))]
+    AddClaudeRef { target: Option<WidgetId>, task: String },
 }
 
 /// App settings (not vault data): which vaults were opened, and the fonts.
@@ -204,6 +271,27 @@ pub struct WorkspaceApp {
     /// Where (world) and on what the canvas context menu was opened.
     pub context_at: Option<V2>,
     pub context_target: Option<WidgetId>,
+    /// Boards opened lately, for "Add to canvas".
+    pub recent_boards: Vec<String>,
+    /// The image clicked in a note: Ctrl+C copies it.
+    pub picked_image: Option<String>,
+    /// Shown before the tasks were opened.
+    pub last_doc: View,
+    pub cards: crate::tasks::CardCache,
+    /// The name being typed for a new task.
+    pub new_task: String,
+    /// The open task's before and after.
+    pub results: Option<crate::results_ui::ResultsPage>,
+    /// Where its sides are on screen, to paste and drop images on.
+    pub result_zones: Vec<(egui::Rect, usize, crate::results::Part)>,
+    /// Where on screen the image being imported was dropped or pasted.
+    media_pos: Option<egui::Pos2>,
+    /// A text field had the keyboard last frame (Esc then only leaves the field).
+    was_typing: bool,
+    /// Messages from background threads.
+    outbox: Arc<Mutex<Vec<String>>>,
+    /// The image last copied with Ctrl+C, so pasting it back places the same file.
+    copied_image: Option<(String, Fingerprint)>,
     last_save: Instant,
     #[cfg(not(target_arch = "wasm32"))]
     last_watch: Instant,
@@ -211,6 +299,16 @@ pub struct WorkspaceApp {
     watcher: Option<crate::watch::DiskWatcher>,
     #[cfg(not(target_arch = "wasm32"))]
     egui_ctx: egui::Context,
+    /// Claude's work on tasks, and the Claude Code processes behind it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub claude: crate::claude::Tasks,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub claude_opts: crate::claude_ui::RunOptions,
+    /// How each run was last seen, to notice it finishing.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub claude_seen: std::collections::HashMap<String, crate::claude::Status>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub gh: crate::github_ui::GhState,
     #[cfg(windows)]
     paste_watch: crate::media::PasteKeyWatch,
     #[cfg(target_arch = "wasm32")]
@@ -229,6 +327,8 @@ impl WorkspaceApp {
         let web_hooks = crate::media::WebHooks::install(pending_imports.clone(), cc.egui_ctx.clone());
 
         let vault = Vault::open(&*storage);
+        #[cfg(not(target_arch = "wasm32"))]
+        let vault_root = std::path::PathBuf::from(storage.location());
         let mut app = Self {
             storage,
             vault,
@@ -252,6 +352,17 @@ impl WorkspaceApp {
             stats: DrawStats::default(),
             canvas_rect: egui::Rect::NOTHING,
             pending_imports,
+            recent_boards: Vec::new(),
+            picked_image: None,
+            last_doc: View::Empty,
+            cards: Default::default(),
+            new_task: String::new(),
+            results: None,
+            result_zones: Vec::new(),
+            media_pos: None,
+            was_typing: false,
+            outbox: Arc::default(),
+            copied_image: None,
             dialog: None,
             switcher: None,
             actions: Vec::new(),
@@ -266,6 +377,14 @@ impl WorkspaceApp {
             watcher: None,
             #[cfg(not(target_arch = "wasm32"))]
             egui_ctx: cc.egui_ctx.clone(),
+            #[cfg(not(target_arch = "wasm32"))]
+            claude: crate::claude::Tasks::new(cc.egui_ctx.clone(), vault_root),
+            #[cfg(not(target_arch = "wasm32"))]
+            claude_opts: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            claude_seen: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            gh: Default::default(),
             #[cfg(windows)]
             paste_watch: Default::default(),
             #[cfg(target_arch = "wasm32")]
@@ -289,17 +408,27 @@ impl WorkspaceApp {
         if self.vault.file_count() == 0 {
             crate::welcome::seed(&mut self.vault, &mut *self.storage, &mut self.ids);
         }
-        let first = self
-            .vault
-            .state
-            .last_open
-            .clone()
-            .filter(|p| self.vault.kind(p).is_some())
-            .or_else(|| ["Welcome.canvas", "Home.md", "README.md"].into_iter().find(|p| self.vault.kind(p).is_some()).map(str::to_owned))
-            .or_else(|| self.vault.files().find(|(_, k)| *k == FileKind::Note).map(|(p, _)| p.to_owned()));
-        if let Some(p) = first {
+        let last = self.vault.state.last_open.clone().filter(|p| self.vault.kind(p).is_some());
+        if let Some(p) = last.or_else(|| self.first_doc()) {
             self.open(&p, false);
         }
+    }
+
+    /// What to show when nothing was open.
+    fn first_doc(&self) -> Option<String> {
+        let usual = ["Welcome.canvas", "Home.md", "README.md"].into_iter().find(|p| self.vault.kind(p).is_some());
+        usual.map(str::to_owned).or_else(|| {
+            let mut notes = self.vault.files().filter(|(p, k)| *k == FileKind::Note && !crate::tasks::is_task(p));
+            notes.next().map(|(p, _)| p.to_owned())
+        })
+    }
+
+    /// A vault path (`dir/file.md`) as a path on disk, with the OS's separators.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub fn full_path(&self, path: &str) -> std::path::PathBuf {
+        let mut full = std::path::PathBuf::from(self.storage.location());
+        full.extend(path.split('/').filter(|p| !p.is_empty()));
+        full
     }
 
     pub fn notify(&mut self, msg: impl Into<String>) {
@@ -312,6 +441,7 @@ impl WorkspaceApp {
 
     pub fn flush(&mut self) {
         self.save_note(true);
+        self.save_results();
         if let Err(e) = self.vault.save(&mut *self.storage) {
             self.notify(format!("Save failed: {e}"));
         }
@@ -342,10 +472,15 @@ impl WorkspaceApp {
         };
         let view = match kind {
             FileKind::Canvas => View::Board(path.to_owned()),
+            FileKind::Note if crate::tasks::is_task(path) => View::Task(path.to_owned()),
             FileKind::Note => View::Note(path.to_owned()),
             FileKind::Image => View::Image(path.to_owned()),
             FileKind::Other => View::File(path.to_owned()),
         };
+        self.go_to(view, remember);
+    }
+
+    pub fn go_to(&mut self, view: View, remember: bool) {
         if view == self.view {
             return;
         }
@@ -357,12 +492,37 @@ impl WorkspaceApp {
         self.show(view);
     }
 
+    /// The note or board that was open before the tasks, or the one to start with.
+    fn show_docs(&mut self) {
+        let last = std::mem::replace(&mut self.last_doc, View::Empty);
+        if last.path().is_some_and(|p| self.vault.contains(p)) {
+            self.go_to(last, true);
+        } else if let Some(p) = self.first_doc() {
+            self.open(&p, true);
+        } else {
+            self.go_to(View::Empty, true);
+        }
+    }
+
     fn show(&mut self, view: View) {
         self.save_note(true);
+        self.save_results();
         self.reset_selection();
         self.note = None;
+        self.results = None;
+        self.result_zones.clear();
+        self.picked_image = None;
+        if !self.view.in_tasks() && view.in_tasks() {
+            self.last_doc = self.view.clone();
+        }
+        if let View::Board(p) = &view {
+            self.recent_boards.retain(|b| b != p);
+            self.recent_boards.insert(0, p.clone());
+        }
         if let Some(p) = view.path() {
             self.vault.set_last_open(p);
+        }
+        if let Some(p) = view.path().filter(|_| !view.in_tasks()) {
             // Reveal the file in the tree.
             let mut dir = parent(p);
             while !dir.is_empty() {
@@ -371,7 +531,7 @@ impl WorkspaceApp {
             }
         }
         match &view {
-            View::Note(p) => {
+            View::Note(p) | View::Task(p) => {
                 let text = self.vault.read_text(p, &*self.storage).unwrap_or_default();
                 let mut page = NotePage::new(p.clone(), text, self.storage.modified(p));
                 page.backlinks = self.vault.backlinks(p, &*self.storage);
@@ -466,6 +626,26 @@ impl WorkspaceApp {
             return;
         }
         match self.vault.resolve(file, from) {
+            Some(path) if path.ends_with(".canvas") => {
+                // `board.canvas#node-id` (a reference from a Claude task): open it at that item.
+                self.open(&path, true);
+                if let Some(node) = heading
+                    && let Some(b) = self.current_board()
+                    && let Some(board) = self.vault.board(b, &*self.storage, &mut self.ids)
+                {
+                    let area = node.strip_prefix("area=").map(|nums| nums.split(',').filter_map(|n| n.parse::<f64>().ok()).collect::<Vec<_>>());
+                    let found = match area {
+                        Some(v) if v.len() == 4 => Some((None, V2::new(v[0] + v[2] / 2.0, v[1] + v[3] / 2.0))),
+                        Some(_) => None,
+                        None => board.all_widgets().into_iter().find(|w| w.node_id == node).map(|w| (Some(w.id), w.rect.center())),
+                    };
+                    if let Some((id, center)) = found {
+                        board.camera.center = center;
+                        self.selected = id;
+                        self.selected_edge = None;
+                    }
+                }
+            }
             Some(path) => {
                 self.open(&path, true);
                 if let Some(n) = self.note.as_mut() {
@@ -475,14 +655,15 @@ impl WorkspaceApp {
             None => {
                 // Like Obsidian: following a link to a missing note creates it next to the linking file.
                 let name = file_name(file).trim_end_matches(".md");
-                let dir = if file.contains('/') { parent(file).to_owned() } else { parent(from).to_owned() };
+                // (From a task it goes to the top folder: notes in `_tasks` are tasks.)
+                let near = if from.starts_with("_tasks/") { "" } else { parent(from) };
+                let dir = if file.contains('/') { parent(file).to_owned() } else { near.to_owned() };
                 let path = join(&dir, &format!("{name}.md"));
                 match self.vault.create_file(&path, b"", &mut *self.storage) {
                     Ok(()) => {
                         self.open(&path, true);
                         if let Some(n) = self.note.as_mut() {
-                            n.editing = true;
-                            n.focus_editor = true;
+                            n.begin_insert(0, "");
                         }
                     }
                     Err(e) => self.notify(format!("Could not create {path}: {e}")),
@@ -504,14 +685,20 @@ impl WorkspaceApp {
             let replacement = v.path().and_then(&map);
             if let Some(n) = replacement {
                 match v {
-                    View::Board(p) | View::Note(p) | View::Image(p) | View::File(p) => *p = n,
-                    View::Empty => {}
+                    View::Board(p) | View::Note(p) | View::Image(p) | View::File(p) | View::Task(p) => *p = n,
+                    View::Empty | View::Tasks => {}
                 }
             }
         };
         fix_view(&mut self.view);
         self.back.iter_mut().for_each(fix_view);
         self.forward.iter_mut().for_each(fix_view);
+        fix_view(&mut self.last_doc);
+        for b in &mut self.recent_boards {
+            if let Some(n) = map(b) {
+                *b = n;
+            }
+        }
         for t in &mut self.trail {
             if let Some(n) = map(t) {
                 *t = n;
@@ -534,6 +721,14 @@ impl WorkspaceApp {
         let storage = crate::storage::NativeStorage::new(std::path::PathBuf::from(path));
         self.storage = Box::new(storage);
         self.vault = Vault::open(&*self.storage);
+        self.claude = crate::claude::Tasks::new(self.egui_ctx.clone(), std::path::PathBuf::from(path));
+        self.claude_seen.clear();
+        self.gh = Default::default();
+        self.cards = Default::default();
+        self.recent_boards.clear();
+        self.last_doc = View::Empty;
+        self.results = None;
+        self.new_task.clear();
         self.watch_vault();
         self.vault_name = file_name(&path.replace('\\', "/")).to_owned();
         self.config.vaults.retain(|v| v != path);
@@ -567,10 +762,11 @@ impl WorkspaceApp {
 
     /// Folder for new files: the one holding what's open (Obsidian's "same folder as current file").
     pub fn current_dir(&self) -> String {
-        self.view.path().map(|p| parent(p).to_owned()).unwrap_or_default()
+        let doc = if self.view.in_tasks() { &self.last_doc } else { &self.view };
+        doc.path().map(|p| parent(p).to_owned()).unwrap_or_default()
     }
 
-    fn insert_widget(&mut self, rect: Rect, kind: WidgetKind) -> Option<WidgetId> {
+    pub(crate) fn insert_widget(&mut self, rect: Rect, kind: WidgetKind) -> Option<WidgetId> {
         let id = self.current_board()?;
         let node = self.ids.canvas_id();
         let w = Widget::new(self.ids.widget(), node, rect, kind);
@@ -630,64 +826,151 @@ impl WorkspaceApp {
     /// Put an existing vault file on the board (dragged from the file tree).
     pub fn add_file(&mut self, path: &str, at: Option<V2>) {
         let at = at.unwrap_or_else(|| self.view_center());
-        let kind = match self.vault.kind(path) {
-            Some(FileKind::Canvas) => {
-                if self.view.path() == Some(path) {
+        if self.view.path() == Some(path) {
+            return self.notify("A board can't contain itself");
+        }
+        if let Some((kind, size)) = self.file_widget(path, self.zoom()) {
+            self.insert_widget(Rect::from_center_size(at, size), kind);
+        }
+    }
+
+    /// How a vault file shows on a board, and how big.
+    fn file_widget(&self, path: &str, zoom: f64) -> Option<(WidgetKind, V2)> {
+        let file = path.to_owned();
+        Some(match self.vault.kind(path)? {
+            FileKind::Canvas => (WidgetKind::Board { path: file }, V2::new(560.0, 380.0)),
+            FileKind::Image => {
+                let size = self.storage.read(path).and_then(|b| image_size(&b)).unwrap_or((400, 300));
+                (WidgetKind::Image { path: file }, self.image_world_size(size, zoom))
+            }
+            FileKind::Note => (WidgetKind::File { path: file, subpath: None }, V2::new(400.0, 400.0)),
+            FileKind::Other => (WidgetKind::File { path: file, subpath: None }, V2::new(400.0, 120.0)),
+        })
+    }
+
+    /// Put something on a board, in free space near where that board was last looked at.
+    fn send_to_canvas(&mut self, item: CanvasItem, board: Option<String>) {
+        self.save_note(true);
+        let created = board.is_none();
+        let path = match board {
+            Some(b) => b,
+            None => {
+                let name = match &item {
+                    CanvasItem::File(p) => format!("{} canvas", stem(p)),
+                    _ => "Untitled canvas".to_owned(),
+                };
+                let path = self.vault.unique_path(&self.current_dir(), &name, "canvas", &*self.storage);
+                let empty = board_core::canvas_file::serialize(&board_core::Board::new(BoardId(0), String::new()));
+                if let Err(e) = self.vault.create_file(&path, &empty, &mut *self.storage) {
+                    return self.notify(format!("Could not create {path}: {e}"));
+                }
+                path
+            }
+        };
+        let (kind, size) = match item {
+            CanvasItem::File(f) | CanvasItem::Image(f) => {
+                if f == path {
                     return self.notify("A board can't contain itself");
                 }
-                WidgetKind::Board { path: path.to_owned() }
+                match self.file_widget(&f, 1.0) {
+                    Some(w) => w,
+                    None => return self.notify(format!("{f} doesn't exist")),
+                }
             }
-            Some(FileKind::Image) => {
-                let size = self.storage.read(path).and_then(|b| image_size(&b)).unwrap_or((400, 300));
-                let r = Rect::from_center_size(at, self.image_world_size(size));
-                self.insert_widget(r, WidgetKind::Image { path: path.to_owned() });
-                return;
+            CanvasItem::Card(text) => {
+                let size = card_size(&text);
+                (WidgetKind::Card { text: text.trim().to_owned() }, size)
             }
-            Some(_) => WidgetKind::File { path: path.to_owned(), subpath: None },
-            None => return,
         };
-        let size = match kind {
-            WidgetKind::Board { .. } => V2::new(560.0, 380.0),
-            _ if path.ends_with(".md") => V2::new(400.0, 400.0),
-            _ => V2::new(400.0, 120.0),
+        let id = self.vault.board_id(&path);
+        let (wid, node) = (self.ids.widget(), self.ids.canvas_id());
+        let Some(b) = self.vault.board(id, &*self.storage, &mut self.ids) else {
+            return self.notify(format!("Can't read {path}, so nothing was added"));
         };
-        self.insert_widget(Rect::from_center_size(at, size), kind);
+        let others: Vec<Rect> = b.all_widgets().iter().map(|w| w.rect).collect();
+        let at = free_spot(&others, b.camera.center, size);
+        b.insert(Widget::new(wid, node, Rect::from_center_size(at, size), kind));
+        if created {
+            self.open(&path, true);
+            self.dialog = Some(Dialog::Rename { name: stem(&path).to_owned(), path });
+        } else {
+            self.recent_boards.retain(|b| *b != path);
+            self.recent_boards.insert(0, path.clone());
+            self.notify(format!("Added to {}", stem(&path)));
+        }
     }
 
     /// Natural size on screen, capped at half the canvas so a big photo doesn't cover everything.
-    fn image_world_size(&self, (px_w, px_h): (u32, u32)) -> V2 {
+    fn image_world_size(&self, (px_w, px_h): (u32, u32), zoom: f64) -> V2 {
         let longest = px_w.max(px_h).max(1) as f64;
         let canvas_side = self.canvas_rect.width().min(self.canvas_rect.height()) as f64;
         let cap = if canvas_side > 0.0 { (canvas_side * 0.5).min(640.0) } else { 480.0 };
-        let fit = longest.min(cap) / self.zoom().max(1e-6) / longest;
+        let fit = longest.min(cap) / zoom.max(1e-6) / longest;
         V2::new(px_w as f64 * fit, px_h as f64 * fit)
     }
 
     /// An image arrived (paste, drop, picker): save it to the attachments folder, then
-    /// show it on the board, or embed it in the note being edited.
+    /// show it on the board, or embed it in the open note or task.
     pub fn import_image(&mut self, name: &str, bytes: &[u8], at: Option<V2>, ctx: &egui::Context) {
         let Some(size) = image_size(bytes) else {
             self.notify(format!("{name}: not an image this app can read"));
             return;
         };
-        let target_note = matches!(&self.note, Some(n) if n.editing);
-        if !target_note && self.current_board().is_none() {
-            self.notify("Open a board, or a note in edit mode (Ctrl+E), to add images");
+        if self.image_target(ctx).is_none() {
+            self.notify("Open a board, a note or a task to add images to it");
             return;
         }
         let path = match self.vault.add_attachment(name, bytes, &mut *self.storage) {
             Ok(p) => p,
             Err(e) => return self.notify(format!("Could not store {name}: {e}")),
         };
-        if target_note {
-            let link = self.vault.link_text(&path);
-            if let Some(n) = self.note.as_mut() {
-                n.insert_at_cursor(ctx, &format!("![[{link}]]"));
+        self.place_image(path, size, at, ctx);
+    }
+
+    /// Where an image arriving now goes.
+    fn image_target(&self, ctx: &egui::Context) -> Option<ImageTarget> {
+        if self.current_board().is_some() {
+            return Some(ImageTarget::Board);
+        }
+        self.note.as_ref()?;
+        if let Some(p) = self.media_pos
+            && let Some((_, i, part)) = self.result_zones.iter().find(|(r, ..)| r.contains(p))
+        {
+            return Some(ImageTarget::Result(*i, *part));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(log) = self.open_task_log()
+            && ctx.memory(|m| m.has_focus(crate::claude_ui::prompt_id(&log)))
+        {
+            return Some(ImageTarget::Prompt(log));
+        }
+        let _ = ctx;
+        Some(ImageTarget::Note)
+    }
+
+    /// Show an image file of the vault on the board, or embed it in the open note or task.
+    fn place_image(&mut self, path: String, size: (u32, u32), at: Option<V2>, ctx: &egui::Context) {
+        let embed = format!("![[{}]]", self.vault.link_text(&path));
+        match self.image_target(ctx) {
+            Some(ImageTarget::Board) => {
+                let at = at.unwrap_or_else(|| self.view_center());
+                let r = Rect::from_center_size(at, self.image_world_size(size, self.zoom()));
+                self.insert_widget(r, WidgetKind::Image { path });
             }
-        } else {
-            let at = at.unwrap_or_else(|| self.view_center());
-            let r = Rect::from_center_size(at, self.image_world_size(size));
-            self.insert_widget(r, WidgetKind::Image { path });
+            Some(ImageTarget::Note) => {
+                let pos = self.media_pos;
+                if let Some(n) = self.note.as_mut() {
+                    n.insert_at_cursor(ctx, &embed, pos);
+                }
+            }
+            Some(ImageTarget::Result(i, part)) => self.add_to_result(i, part, &embed),
+            #[cfg(not(target_arch = "wasm32"))]
+            Some(ImageTarget::Prompt(log)) => {
+                if let Some(t) = self.claude.get_mut(&log) {
+                    t.draft += &format!(" {embed} ");
+                }
+            }
+            None => self.notify("Open a board, a note or a task to add images to it"),
         }
     }
 
@@ -698,6 +981,7 @@ impl WorkspaceApp {
 
     pub fn pick_image(&mut self, ctx: &egui::Context, at: Option<V2>) {
         const EXT: &[&str] = board_core::canvas_file::IMAGE_EXTENSIONS;
+        self.media_pos = None;
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(path) = rfd::FileDialog::new().add_filter("Images", EXT).pick_file() {
             match std::fs::read(&path) {
@@ -777,9 +1061,6 @@ impl WorkspaceApp {
         match self.vault.create_file(&path, b"", &mut *self.storage) {
             Ok(()) => {
                 self.open(&path, true);
-                if let Some(n) = self.note.as_mut() {
-                    n.editing = true;
-                }
                 self.dialog = Some(Dialog::Rename { name: stem(&path).to_owned(), path });
             }
             Err(e) => self.notify(format!("Could not create {path}: {e}")),
@@ -817,21 +1098,109 @@ impl WorkspaceApp {
         self.flush();
         match self.vault.rename(path, &new_path, &mut *self.storage, &mut self.ids) {
             Ok(()) => {
-                self.remap(path, &new_path);
-                if let Some(n) = self.note.as_mut() {
-                    // Links in the open note may have been rewritten on disk.
-                    if let Some(t) = self.vault.read_text(&n.path, &*self.storage) {
-                        n.text = t;
-                    }
-                    n.backlinks = self.vault.backlinks(&n.path.clone(), &*self.storage);
+                self.moved(path, &new_path);
+                if crate::tasks::is_task(&new_path) {
+                    self.edit_task(&new_path, |t| crate::tasks::set_title(t, stem(&new_path)));
+                } else if let Some(n) = self.note.as_mut().filter(|n| n.path == new_path && n.text.trim().is_empty()) {
+                    n.begin_insert(0, ""); // a new note, just named: write in it
                 }
             }
             Err(e) => self.notify(format!("Rename failed: {e}")),
         }
     }
 
+    /// A file or folder dragged in the tree: into another folder, or to a new spot in its own.
+    pub fn move_item(&mut self, path: &str, dir: &str, before: Option<&str>) {
+        self.flush();
+        match self.vault.move_to(path, dir, before, &mut *self.storage, &mut self.ids) {
+            Ok(new_path) if new_path != path => {
+                self.moved(path, &new_path);
+                if !dir.is_empty() {
+                    self.vault.set_folder_open(dir, true);
+                }
+            }
+            Ok(_) => {}
+            Err(e) => self.notify(format!("Move failed: {e}")),
+        }
+    }
+
+    /// After a rename or move: views, history and the open note follow the new path.
+    pub fn moved(&mut self, old: &str, new: &str) {
+        self.remap(old, new);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.claude.rename(old, new);
+        if let Some((p, _)) = &mut self.copied_image
+            && p == old
+        {
+            *p = new.to_owned();
+        }
+        if let Some(n) = self.note.as_mut() {
+            // Links in the open note may have been rewritten on disk.
+            if let Some(t) = self.vault.read_text(&n.path, &*self.storage) {
+                n.reload(t);
+            }
+            n.backlinks = self.vault.backlinks(&n.path.clone(), &*self.storage);
+        }
+    }
+
+    /// Ctrl+C on the board. An image goes on the system clipboard as a full-size image,
+    /// so it pastes into other apps, browsers and other boards; a card or text label as
+    /// its text; a link as its URL.
+    pub fn copy_widget(&mut self, id: WidgetId, ctx: &egui::Context) {
+        let Some(kind) = self.current_board().and_then(|b| self.vault.loaded_board(b)).and_then(|b| b.widget(id)).map(|w| w.kind.clone())
+        else {
+            return;
+        };
+        match kind {
+            WidgetKind::Image { path } => self.copy_image(path, ctx),
+            WidgetKind::Card { text } | WidgetKind::Label { text, .. } => self.copy_text(&text, "Text copied", ctx),
+            WidgetKind::Link { url } => self.copy_text(&url, "Link copied", ctx),
+            _ => {}
+        }
+    }
+
+    /// Put an image file of the vault on the system clipboard, full size.
+    fn copy_image(&mut self, path: String, ctx: &egui::Context) {
+        let Some(bytes) = self.storage.read(&path) else {
+            return self.notify(format!("Could not read {path}"));
+        };
+        let Ok(img) = image::load_from_memory(&bytes) else {
+            return self.notify(format!("{}: not an image this app can read", file_name(&path)));
+        };
+        let rgba = img.to_rgba8();
+        let size = [rgba.width() as usize, rgba.height() as usize];
+        let print = Fingerprint::of_rgba(size, rgba.as_raw());
+        ctx.copy_image(egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()));
+        self.copied_image = Some((path, print));
+        self.notify("Image copied");
+    }
+
+    /// Put text on the clipboard, and say so only if it got there.
+    pub fn copy_text(&mut self, text: &str, done: &str, ctx: &egui::Context) {
+        let _ = ctx;
+        #[cfg(not(target_arch = "wasm32"))]
+        let result = crate::shell::copy_text(text);
+        #[cfg(target_arch = "wasm32")]
+        let result: Result<(), String> = {
+            ctx.copy_text(text.to_owned());
+            Ok(())
+        };
+        match result {
+            Ok(()) => self.notify(done),
+            Err(e) => self.notify(format!("Couldn't copy, another program is using the clipboard: {e}")),
+        }
+    }
+
+    /// The file of the image last copied here, if `print` is that image (pasted back).
+    fn copied_image_path(&self, print: &Fingerprint) -> Option<String> {
+        let (path, copied) = self.copied_image.as_ref()?;
+        (copied.matches(print) && self.vault.contains(path)).then(|| path.clone())
+    }
+
     pub fn trash(&mut self, path: &str) {
         self.flush();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.forget_issue(path);
         match self.vault.trash(path, &mut *self.storage) {
             Ok(()) => {
                 let gone = |v: &View| v.path().is_some_and(|p| p == path || p.starts_with(&format!("{path}/")));
@@ -881,13 +1250,30 @@ impl WorkspaceApp {
                     }
                 }
                 Action::FitView => self.fit_view(),
-                Action::ToggleEdit => {
+                Action::ToggleSource => {
                     if let Some(n) = self.note.as_mut() {
-                        n.editing = !n.editing;
-                        n.focus_editor = n.editing;
+                        n.settle(0);
+                        n.source = !n.source;
+                        n.focus_editor = n.source;
                     }
                     self.save_note(true);
                 }
+                Action::ToCanvas { item, board } => self.send_to_canvas(item, board),
+                Action::CopyImage(p) => self.copy_image(p, ctx),
+                Action::CopyText(t) => self.copy_text(&t, "Copied", ctx),
+                Action::ShowTasks => self.go_to(View::Tasks, true),
+                Action::ShowDocs => self.show_docs(),
+                Action::MakeTask(seed) => self.make_task(&seed),
+                Action::TaskFrom(id) => self.task_from_widget(id),
+                Action::AddTask(title) => {
+                    self.create_task(&TaskSeed { title, body: String::new() });
+                }
+                Action::MoveTask { path, stage, order } => self.move_task(&path, stage, order),
+                Action::FitTaskName(p) => self.fit_task_name(&p),
+                #[cfg(not(target_arch = "wasm32"))]
+                Action::RunTask(p) => self.run_task(&p),
+                #[cfg(not(target_arch = "wasm32"))]
+                Action::Github(c) => self.github_command(c),
                 Action::NewNote(dir) => self.new_note(&dir),
                 Action::NewBoard(dir) => self.new_board(&dir),
                 Action::Dialog(d) => self.dialog = Some(d),
@@ -902,6 +1288,12 @@ impl WorkspaceApp {
                     #[cfg(not(target_arch = "wasm32"))]
                     self.open_vault(&_p);
                 }
+                #[cfg(not(target_arch = "wasm32"))]
+                Action::Claude { path, cmd } => self.claude_command(path, cmd),
+                #[cfg(not(target_arch = "wasm32"))]
+                Action::CopyClaudeRef(target) => self.copy_claude_ref(target),
+                #[cfg(not(target_arch = "wasm32"))]
+                Action::AddClaudeRef { target, task } => self.add_claude_ref(target, &task),
                 Action::Bookmark { path, on } => {
                     if on {
                         let folder = self.vault.is_folder(&path);
@@ -923,11 +1315,27 @@ impl WorkspaceApp {
                         self.vault.set_folder_open(&at, true);
                     }
                 }
+                Action::CopyWidget(id) => self.copy_widget(id, ctx),
+                Action::MoveItem { path, dir, before } => self.move_item(&path, &dir, before.as_deref()),
+                Action::ClearOrder(dir) => self.vault.clear_order(&dir),
                 Action::Reveal(_p) => {
-                    #[cfg(windows)]
+                    #[cfg(not(target_arch = "wasm32"))]
                     {
-                        let full = std::path::PathBuf::from(self.storage.location()).join(&_p);
-                        let _ = std::process::Command::new("explorer").arg("/select,").arg(&full).spawn();
+                        self.flush(); // it may not be on disk yet
+                        let (full, out, ctx) = (self.full_path(&_p), self.outbox.clone(), ctx.clone());
+                        std::thread::spawn(move || {
+                            if let Some(msg) = crate::shell::reveal(&full) {
+                                out.lock().unwrap_or_else(|e| e.into_inner()).push(msg);
+                                ctx.request_repaint();
+                            }
+                        });
+                    }
+                }
+                Action::CopyPath(_p) => {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        let full = crate::shell::os_path(&self.full_path(&_p)).display().to_string();
+                        self.copy_text(&full, &format!("Copied {full}"), ctx);
                     }
                 }
             }
@@ -943,12 +1351,14 @@ impl WorkspaceApp {
 
         // Drag-and-drop from the OS. No mouse moves arrive during a file drag, so ask the
         // OS (desktop) or the browser's drop event (web) where the files were released.
+        let dropped_none = dropped.is_empty();
         if !dropped.is_empty() {
             #[cfg(not(target_arch = "wasm32"))]
             let drop_pos = crate::media::os_cursor_pos(ctx).or(pointer);
             #[cfg(target_arch = "wasm32")]
             let drop_pos = self.web_hooks.take_drop_pos().or(pointer);
             let drop_pos = drop_pos.filter(|p| self.canvas_rect.contains(*p));
+            self.media_pos = drop_pos;
 
             for (i, file) in dropped.into_iter().enumerate() {
                 let at = drop_pos.map(|p| p + egui::vec2(i as f32 * 24.0, i as f32 * 24.0));
@@ -981,15 +1391,37 @@ impl WorkspaceApp {
         // Ctrl+V. Images go in even while typing (a text field can't hold them);
         // text only becomes a card when no text field has focus.
         let paste_at = pointer.and_then(|p| self.screen_to_world(p));
+        if dropped_none {
+            self.media_pos = pointer;
+        }
         #[cfg(windows)]
         let pasted = events.iter().any(|e| matches!(e, egui::Event::Paste(_) | egui::Event::PasteImage(_)));
         for event in events {
             match event {
-                egui::Event::PasteImage(img) => match crate::media::encode_png(&img) {
-                    Some(png) => self.import_image(&Self::pasted_image_name(), &png, paste_at, ctx),
-                    None => self.notify("Could not read the pasted image"),
-                },
-                egui::Event::Paste(text) if !typing && on_board => self.paste_text(&text, paste_at, ctx),
+                egui::Event::PasteImage(img) => {
+                    // Our own copied image coming back: place the same file again.
+                    let print = Fingerprint::of_color_image(&img);
+                    if let Some(path) = self.copied_image_path(&print) {
+                        let [w, h] = print.size;
+                        self.place_image(path, (w as u32, h as u32), paste_at, ctx);
+                        continue;
+                    }
+                    match crate::media::encode_png(&img) {
+                        Some(png) => self.import_image(&Self::pasted_image_name(), &png, paste_at, ctx),
+                        None => self.notify("Could not read the pasted image"),
+                    }
+                }
+                egui::Event::Copy if !typing && on_board && self.editing.is_none() => {
+                    if let Some(id) = self.selected {
+                        self.copy_widget(id, ctx);
+                    }
+                }
+                egui::Event::Copy if !typing && self.picked_image.is_some() => {
+                    if let Some(p) = self.picked_image.clone() {
+                        self.copy_image(p, ctx);
+                    }
+                }
+                egui::Event::Paste(text) if !typing && (on_board || self.note.is_some()) => self.paste_text(&text, paste_at, ctx),
                 _ => {}
             }
         }
@@ -1013,17 +1445,28 @@ impl WorkspaceApp {
         // Imports finished asynchronously (web file reads, web image paste, web file picker).
         let pending = std::mem::take(&mut *self.pending_imports.lock().unwrap());
         for p in pending {
+            self.media_pos = p.at.or(if p.paste { pointer } else { None });
             let at = match p.at {
                 Some(screen) => self.screen_to_world(screen),
                 None if p.paste => paste_at,
                 None => None,
             };
+            if p.paste
+                && self.copied_image.is_some()
+                && let Some(print) = Fingerprint::of_bytes(&p.bytes)
+                && let Some(path) = self.copied_image_path(&print)
+            {
+                let [w, h] = print.size;
+                self.place_image(path, (w as u32, h as u32), at, ctx);
+                continue;
+            }
             let name = if p.paste { Self::pasted_image_name() } else { p.name };
             self.import_image(&name, &p.bytes, at, ctx);
         }
     }
 
-    /// Pasted text on a board: a path to an image file imports it, anything else becomes a card.
+    /// Pasted text: a path to an image file imports it; anything else becomes a card on a
+    /// board, or a paragraph of its own in a note.
     fn paste_text(&mut self, text: &str, at: Option<V2>, ctx: &egui::Context) {
         let trimmed = text.trim().trim_matches('"');
         if trimmed.is_empty() {
@@ -1043,11 +1486,12 @@ impl WorkspaceApp {
                 return;
             }
         }
-        let _ = ctx;
+        let pos = self.media_pos;
+        if let Some(n) = self.note.as_mut() {
+            return n.insert_at_cursor(ctx, text.trim(), pos);
+        }
         let at = at.unwrap_or_else(|| self.view_center());
-        // ~34 characters per line at the default width.
-        let lines: usize = text.lines().map(|l| l.chars().count() / 34 + 1).sum::<usize>().max(1);
-        let size = V2::new(300.0, (40.0 + lines as f64 * 24.0).clamp(80.0, 900.0));
+        let size = card_size(text);
         self.insert_widget(Rect::from_center_size(at, size), WidgetKind::Card { text: text.trim().to_owned() });
     }
 
@@ -1064,8 +1508,9 @@ impl WorkspaceApp {
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
         use egui::{Key, KeyboardShortcut, Modifiers};
-        let (open, edit, save, back, fwd) = ctx.input_mut(|i| {
+        let (tasks, open, edit, save, back, fwd) = ctx.input_mut(|i| {
             (
+                i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::T)),
                 i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::O))
                     || i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::P)),
                 i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::E)),
@@ -1077,8 +1522,11 @@ impl WorkspaceApp {
         if open {
             self.actions.push(Action::QuickSwitcher);
         }
+        if tasks {
+            self.actions.push(if self.view.in_tasks() { Action::ShowDocs } else { Action::ShowTasks });
+        }
         if edit && self.note.is_some() {
-            self.actions.push(Action::ToggleEdit);
+            self.actions.push(Action::ToggleSource);
         }
         if save {
             self.flush();
@@ -1092,9 +1540,18 @@ impl WorkspaceApp {
         if ctx.egui_wants_keyboard_input() || self.dialog.is_some() || self.switcher.is_some() {
             return;
         }
-        let esc = ctx.input(|i| i.key_pressed(Key::Escape));
-        if self.note.is_some() {
-            if esc {
+        // egui has already taken the keyboard from a field Esc was pressed in.
+        let esc = ctx.input(|i| i.key_pressed(Key::Escape)) && !self.was_typing;
+        if let Some(n) = self.note.as_mut() {
+            let (undo, redo) = ctx.input_mut(|i| {
+                let redo = i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Y))
+                    || i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z));
+                (!redo && i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Z)), redo)
+            });
+            if undo || redo {
+                n.step_back(redo);
+            }
+            if esc && n.edit.is_none() {
                 self.actions.push(Action::GoUp);
             }
             return;
@@ -1228,7 +1685,7 @@ impl WorkspaceApp {
             let m = self.storage.modified(&n.path);
             if m != n.disk_mtime {
                 if let Some(t) = self.vault.read_text(&n.path, &*self.storage) {
-                    n.text = t;
+                    n.reload(t);
                 }
                 n.disk_mtime = m;
             }
@@ -1237,6 +1694,10 @@ impl WorkspaceApp {
 
     fn housekeeping(&mut self, ctx: &egui::Context) {
         let frame = self.frame;
+        let messages = std::mem::take(&mut *self.outbox.lock().unwrap_or_else(|e| e.into_inner()));
+        for msg in messages {
+            self.notify(msg);
+        }
         self.save_note(false);
         if self.note.as_ref().is_some_and(|n| n.dirty) {
             ctx.request_repaint_after(crate::notes::NOTE_SAVE_DELAY);
@@ -1271,6 +1732,11 @@ impl eframe::App for WorkspaceApp {
         let ctx = ui.ctx().clone();
 
         self.watch_disk(&ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.poll_claude(&ctx);
+            self.poll_github(&ctx);
+        }
         self.handle_media(&ctx);
         self.shortcuts(&ctx);
 
@@ -1278,15 +1744,20 @@ impl eframe::App for WorkspaceApp {
             .resizable(true)
             .default_size(260.0)
             .show(ui, |ui| self.explorer(ui));
-        egui::Panel::right("inspector")
-            .resizable(true)
-            .default_size(270.0)
-            .show(ui, |ui| self.inspector(ui));
+        // The kanban needs the width, and has nothing to inspect.
+        if self.view != View::Tasks {
+            egui::Panel::right("inspector")
+                .resizable(true)
+                .default_size(270.0)
+                .show(ui, |ui| self.inspector(ui));
+        }
         egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
         egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
         egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| match self.view.clone() {
             View::Board(_) => self.canvas(ui),
             View::Note(_) => self.note_view(ui),
+            View::Tasks => self.tasks_view(ui),
+            View::Task(_) => self.task_view(ui),
             View::Image(p) => self.image_view(ui, &p),
             View::File(p) => {
                 self.canvas_rect = ui.max_rect();
@@ -1306,11 +1777,42 @@ impl eframe::App for WorkspaceApp {
         self.quick_switcher(&ctx);
         self.apply_actions(&ctx);
         self.housekeeping(&ctx);
+        self.was_typing = ctx.egui_wants_keyboard_input();
     }
 
     fn on_exit(&mut self) {
         self.flush();
     }
+}
+
+/// How big a card a piece of text needs: ~34 characters per line at the default width.
+fn card_size(text: &str) -> V2 {
+    let lines: usize = text.trim().lines().map(|l| l.chars().count() / 34 + 1).sum::<usize>().max(1);
+    V2::new(300.0, (40.0 + lines as f64 * 24.0).clamp(80.0, 900.0))
+}
+
+/// The closest place to `center` where something of `size` covers nothing in `others`.
+fn free_spot(others: &[Rect], center: V2, size: V2) -> V2 {
+    let (dx, dy) = (size.x / 2.0 + 20.0, size.y / 2.0 + 20.0);
+    for ring in 0..60i32 {
+        let mut best: Option<(f64, V2)> = None;
+        for x in -ring..=ring {
+            for y in -ring..=ring {
+                if x.abs().max(y.abs()) != ring {
+                    continue;
+                }
+                let d = V2::new(x as f64 * dx, y as f64 * dy);
+                let room = Rect::from_center_size(center + d, size).expand(16.0);
+                if best.is_none_or(|(b, _)| d.length() < b) && !others.iter().any(|o| o.intersects(&room)) {
+                    best = Some((d.length(), center + d));
+                }
+            }
+        }
+        if let Some((_, at)) = best {
+            return at;
+        }
+    }
+    center
 }
 
 fn setup_style(ctx: &egui::Context) {

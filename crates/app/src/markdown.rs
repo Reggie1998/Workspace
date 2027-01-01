@@ -7,6 +7,7 @@
 //!   cards ([`card_job`]).
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::Arc;
 
 use eframe::egui::{
@@ -22,6 +23,16 @@ pub struct Style {
     pub bold: bool,
     pub italic: bool,
     pub strike: bool,
+    pub tone: Tone,
+}
+
+/// Colour given to a measured change: better or worse.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Tone {
+    #[default]
+    Plain,
+    Good,
+    Bad,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -39,6 +50,8 @@ pub struct ListItem {
     /// `Some(done)` for `- [ ]` tasks, with the byte offset of the `[` in the source.
     pub task: Option<(bool, usize)>,
     pub blocks: Vec<Block>,
+    /// Where the item is in the source (byte offsets), nested items included.
+    pub span: Range<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -87,6 +100,23 @@ fn level(l: HeadingLevel) -> u8 {
 
 /// Parse markdown into blocks.
 pub fn parse(text: &str) -> Vec<Block> {
+    parse_spanned(text).into_iter().map(|(b, _)| b).collect()
+}
+
+/// A block's range without the blank space around it, starting at its line's start.
+fn tidy_span(text: &str, r: Range<usize>) -> Range<usize> {
+    let end = r.start + text[r.clone()].trim_end().len();
+    let line = text[..r.start].rfind('\n').map_or(0, |i| i + 1);
+    let start = if text[line..r.start].trim().is_empty() { line } else { r.start };
+    start..end.max(start)
+}
+
+/// Parse markdown into its top-level blocks, each with where it is in `text` (byte
+/// offsets), so a block can be edited in place.
+pub fn parse_spanned(text: &str) -> Vec<(Block, Range<usize>)> {
+    let mut spans: Vec<Range<usize>> = Vec::new();
+    let mut depth = 0usize;
+    let mut outer = 0..0;
     let mut stack: Vec<Frame> = vec![Frame::Blocks(Vec::new())];
     let mut style = Style::default();
     // Open link/image: (dest, wiki, collected text).
@@ -119,6 +149,15 @@ pub fn parse(text: &str) -> Vec<Block> {
     }
 
     for (ev, range) in Parser::new_ext(text, options()).into_offset_iter() {
+        let closes = matches!(ev, Event::End(_));
+        if matches!(ev, Event::Start(_)) {
+            if depth == 0 {
+                outer = range.clone();
+            }
+            depth += 1;
+        } else if depth == 0 {
+            outer = range.clone(); // a rule: no start and end
+        }
         match ev {
             Event::Start(tag) => match tag {
                 Tag::Paragraph => stack.push(Frame::Inlines(None, Vec::new())),
@@ -132,7 +171,7 @@ pub fn parse(text: &str) -> Vec<Block> {
                     stack.push(Frame::Code(lang, String::new()));
                 }
                 Tag::List(start) => stack.push(Frame::List(start, Vec::new())),
-                Tag::Item => stack.push(Frame::Item(ListItem { task: None, blocks: Vec::new() }, Vec::new())),
+                Tag::Item => stack.push(Frame::Item(ListItem { task: None, blocks: Vec::new(), span: tidy_span(text, range.clone()) }, Vec::new())),
                 Tag::Table(_) => stack.push(Frame::Table { head: Vec::new(), rows: Vec::new(), row: Vec::new(), in_head: false }),
                 Tag::TableHead => {
                     if let Some(Frame::Table { in_head, .. }) = stack.last_mut() {
@@ -283,9 +322,20 @@ pub fn parse(text: &str) -> Vec<Block> {
             }
             Event::FootnoteReference(_) => {}
         }
+        if closes {
+            depth = depth.saturating_sub(1);
+        }
+        // Not everything makes a block (HTML is skipped), so go by how many there are.
+        if depth == 0
+            && let Some(Frame::Blocks(v)) = stack.first()
+        {
+            while spans.len() < v.len() {
+                spans.push(tidy_span(text, outer.clone()));
+            }
+        }
     }
     match stack.into_iter().next() {
-        Some(Frame::Blocks(v)) => v,
+        Some(Frame::Blocks(v)) => v.into_iter().zip(spans).collect(),
         _ => Vec::new(),
     }
 }
@@ -323,9 +373,8 @@ pub fn plain(inlines: &[Inline]) -> String {
 }
 
 /// Headings of a note, for the outline.
-pub fn outline(blocks: &[Block]) -> Vec<(u8, String)> {
+pub fn outline<'a>(blocks: impl Iterator<Item = &'a Block>) -> Vec<(u8, String)> {
     blocks
-        .iter()
         .filter_map(|b| match b {
             Block::Heading(l, v) => Some((*l, plain(v))),
             _ => None,
@@ -385,6 +434,8 @@ pub enum MdClick {
     Wiki { target: String },
     Url(String),
     ToggleTask(usize),
+    /// An image was clicked (selects it, for Ctrl+C), or double-clicked (opens it).
+    Image { path: String, open: bool },
 }
 
 pub struct MdCtx<'a> {
@@ -399,11 +450,17 @@ pub struct MdCtx<'a> {
     /// Embedded notes nest at most this deep.
     pub depth: u32,
     pub tasks_clickable: bool,
+    /// The image shown as selected.
+    pub selected_image: Option<String>,
+    /// Filled in while drawing: where list items ended up, with their source ranges...
+    pub items: Vec<(egui::Rect, Range<usize>)>,
+    /// ...and images, with their files.
+    pub images: Vec<(egui::Rect, String)>,
 }
 
-const BODY: f32 = 15.0;
+pub const BODY: f32 = 15.0;
 
-fn heading_size(l: u8) -> f32 {
+pub fn heading_size(l: u8) -> f32 {
     match l {
         1 => 27.0,
         2 => 22.0,
@@ -424,8 +481,15 @@ fn rich(t: &str, s: Style, size: f32) -> RichText {
     if s.strike {
         r = r.strikethrough();
     }
-    r
+    match s.tone {
+        Tone::Plain => r,
+        Tone::Good => r.color(GOOD),
+        Tone::Bad => r.color(BAD),
+    }
 }
+
+pub const GOOD: Color32 = Color32::from_rgb(110, 205, 140);
+pub const BAD: Color32 = Color32::from_rgb(240, 130, 110);
 
 pub fn show(ui: &mut egui::Ui, blocks: &[Block], md: &mut MdCtx<'_>) {
     for (i, b) in blocks.iter().enumerate() {
@@ -436,7 +500,7 @@ pub fn show(ui: &mut egui::Ui, blocks: &[Block], md: &mut MdCtx<'_>) {
     }
 }
 
-fn show_block(ui: &mut egui::Ui, b: &Block, md: &mut MdCtx<'_>) {
+pub fn show_block(ui: &mut egui::Ui, b: &Block, md: &mut MdCtx<'_>) {
     match b {
         Block::Heading(l, v) => {
             ui.add_space(if *l <= 2 { 10.0 } else { 4.0 });
@@ -453,7 +517,7 @@ fn show_block(ui: &mut egui::Ui, b: &Block, md: &mut MdCtx<'_>) {
         Block::Para(v) => show_para(ui, v, BODY, md),
         Block::List { start, items } => {
             for (n, item) in items.iter().enumerate() {
-                ui.horizontal_top(|ui| {
+                let row = ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     match (item.task, start) {
                         (Some((done, offset)), _) => {
@@ -475,6 +539,9 @@ fn show_block(ui: &mut egui::Ui, b: &Block, md: &mut MdCtx<'_>) {
                         show(ui, &item.blocks, md);
                     });
                 });
+                if md.depth == 0 {
+                    md.items.push((row.response.rect, item.span.clone()));
+                }
             }
         }
         Block::Code { text, .. } => {
@@ -668,6 +735,26 @@ fn show_para(ui: &mut egui::Ui, v: &[Inline], size: f32, md: &mut MdCtx<'_>) {
         }
         return;
     }
+    // An embed on a line of its own inside a paragraph is shown too, between the text.
+    let lines: Vec<&[Inline]> = v.split(|i| matches!(i, Inline::Break)).collect();
+    let is_embed = |l: &[Inline]| matches!(l, [Inline::Embed { .. }]);
+    if lines.iter().any(|l| is_embed(l)) {
+        let mut at = 0;
+        while at < lines.len() {
+            let n = lines[at..].iter().take_while(|l| !is_embed(l)).count();
+            if n > 0 {
+                let text: Vec<Inline> = lines[at..at + n].join(&Inline::Break);
+                if !text.is_empty() {
+                    show_para(ui, &text, size, md);
+                }
+                at += n;
+            } else {
+                show_para(ui, lines[at], size, md);
+                at += 1;
+            }
+        }
+        return;
+    }
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         for i in v {
@@ -713,6 +800,13 @@ fn link_click(dest: &str) -> MdClick {
 fn show_embed(ui: &mut egui::Ui, dest: &str, alt: &str, wiki: bool, md: &mut MdCtx<'_>) {
     let target = if wiki { dest.to_owned() } else { dest.replace("%20", " ") };
     let file = target.split('#').next().unwrap_or(&target).to_owned();
+    if dest.contains("://") {
+        // An image on the web (GitHub issues have these): shown as a link, not downloaded.
+        if ui.link(RichText::new(format!("Image: {dest}")).size(BODY)).clicked() {
+            md.clicks.push(MdClick::Url(dest.to_owned()));
+        }
+        return;
+    }
     let Some(path) = (md.resolve)(&file) else {
         ui.label(RichText::new(format!("Missing: {file}")).weak().italics());
         return;
@@ -724,7 +818,14 @@ fn show_embed(ui: &mut egui::Ui, dest: &str, alt: &str, wiki: bool, md: &mut MdC
             Some(tex) => {
                 let w = want_w.unwrap_or(tex.size[0] as f32).min(ui.available_width());
                 let size = egui::vec2(w, w / tex.aspect());
-                ui.add(egui::Image::new((tex.id, size)));
+                let r = ui.add(egui::Image::new((tex.id, size)).sense(egui::Sense::click()));
+                if md.selected_image.as_deref() == Some(path.as_str()) {
+                    ui.painter().rect_stroke(r.rect.expand(2.0), 3.0, Stroke::new(2.0, ACCENT), egui::StrokeKind::Outside);
+                }
+                if r.clicked() {
+                    md.clicks.push(MdClick::Image { path: path.clone(), open: r.double_clicked() });
+                }
+                md.images.push((r.rect, path));
             }
             None => {
                 let w = want_w.unwrap_or(320.0).min(ui.available_width());
