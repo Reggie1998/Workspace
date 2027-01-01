@@ -15,7 +15,8 @@ use crate::markdown::{self, Block, MdClick, MdCtx};
 /// Edits are written this long after the last keystroke.
 pub const NOTE_SAVE_DELAY: Duration = Duration::from_millis(700);
 /// Readable line length, like Obsidian's.
-pub const PAGE_WIDTH: f32 = 760.0;
+/// A page's width, in text sizes: longer lines are hard to follow back to the next.
+const PAGE_WIDTH: f32 = 44.0;
 
 /// A note's text as shown on boards, with a content key computed once when read
 /// (so drawing never has to hash or copy the text).
@@ -105,7 +106,7 @@ pub struct NotePage {
     spots: Vec<(egui::Rect, usize)>,
     /// A task's title while it's being typed.
     pub title_draft: Option<String>,
-    /// Stays the same when the file is renamed.
+    /// Stays the same when the file is renamed. How far down the page is goes by it.
     pub uid: u64,
     /// What the open right-click menu is about.
     menu: Option<MenuAt>,
@@ -426,6 +427,14 @@ impl WorkspaceApp {
                 MdClick::ToggleTask(offset) => toggle = Some(offset),
                 MdClick::Image { path, open } => {
                     if open {
+                        // Over the page, which stays where it is.
+                        #[cfg(not(target_arch = "wasm32"))]
+                        {
+                            let title = board_core::storage::stem(&path).to_owned();
+                            let source = crate::previews::Source::Vault(path);
+                            self.preview = Some(crate::previews::Preview { title, source, big: false, back_to: None });
+                        }
+                        #[cfg(target_arch = "wasm32")]
                         self.actions.push(Action::Open(path));
                     } else {
                         self.picked_image = Some(path);
@@ -440,7 +449,7 @@ impl WorkspaceApp {
     pub fn note_view(&mut self, ui: &mut egui::Ui) {
         self.canvas_rect = ui.max_rect();
         let Some(mut note) = self.note.take() else { return };
-        egui::Frame::new().fill(Color32::from_rgb(20, 21, 25)).show(ui, |ui| {
+        egui::Frame::new().fill(crate::theme::PAGE).show(ui, |ui| {
             ui.set_min_size(ui.available_size());
             page(ui, note.uid, |ui| {
                 self.note_header(ui, &mut note);
@@ -490,7 +499,7 @@ impl WorkspaceApp {
                 }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     let r = ui.add(
-                        egui::Label::new(RichText::new(&title).size(30.0).strong()).truncate().selectable(false).sense(egui::Sense::click()),
+                        egui::Label::new(RichText::new(&title).size(30.0).family(crate::theme::bold())).truncate().selectable(false).sense(egui::Sense::click()),
                     );
                     let r = r.on_hover_text("Double-click to rename");
                     if r.double_clicked() {
@@ -513,7 +522,7 @@ impl WorkspaceApp {
             let r = ui.add(
                 egui::TextEdit::multiline(&mut note.text)
                     .id(id)
-                    .font(egui::FontId::monospace(14.0))
+                    .font(egui::FontId::monospace(crate::reading::body() * 0.9))
                     .desired_width(f32::INFINITY)
                     .desired_rows(30)
                     .lock_focus(true)
@@ -564,7 +573,7 @@ impl WorkspaceApp {
         // The empty page below the last block: click to add to the end.
         let empty = hits.iter().all(|h| h.fixed) && note.edit.is_none();
         if empty {
-            ui.label(RichText::new(hint).size(markdown::BODY).weak());
+            ui.label(crate::reading::prose(hint, crate::reading::body()).weak());
         }
         let (rest, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), if task { 36.0 } else { 220.0 }), egui::Sense::hover());
 
@@ -680,7 +689,7 @@ impl WorkspaceApp {
 
 /// A page of readable width in the middle of the area, scrolling.
 pub fn page(ui: &mut egui::Ui, id: u64, add: impl FnOnce(&mut egui::Ui)) {
-    let width = (ui.available_width() - 64.0).clamp(120.0, PAGE_WIDTH);
+    let width = (ui.available_width() - 64.0).clamp(120.0, PAGE_WIDTH * crate::reading::body());
     let margin = ((ui.available_width() - width) * 0.5).max(32.0);
     egui::ScrollArea::vertical().id_salt(("note", id)).auto_shrink([false, false]).show(ui, |ui| {
         ui.horizontal(|ui| {
@@ -721,7 +730,7 @@ fn draw_blocks(
             continue;
         }
         if !hits.is_empty() || base > 0 {
-            ui.add_space(6.0);
+            ui.add_space(markdown::gap(ui));
         }
         let range = shifted(range, base);
         let (clicks, items, images) = (md.clicks.len(), md.items.len(), md.images.len());
@@ -859,7 +868,7 @@ fn block_editor(
         .desired_width(f32::INFINITY)
         .desired_rows(1)
         .lock_focus(true)
-        .hint_text(RichText::new("Write…").size(markdown::BODY))
+        .hint_text(crate::reading::prose("Write…", crate::reading::body()))
         .layouter(&mut layouter)
         .show(ui);
     let rect = out.response.rect;

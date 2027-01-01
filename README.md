@@ -46,7 +46,9 @@ Files changed by other programs (git, an editor, Obsidian) are picked up within 
 
 App settings (recent vaults, fonts) live in `%APPDATA%\Workspace\config.json`
 (override the folder with `WORKSPACE_DATA`). `"text_font"` and `"code_font"` name any
-installed font (default Lato and Cascadia Code; `""` for the built-in ones); restart to apply. The browser version keeps its vault in `localStorage`.
+installed font (default Lato and Cascadia Code; `""` for the built-in ones); restart to apply.
+**Aa** at the top of the sidebar adjusts how text looks while you look at it: size, line and
+letter spacing, brightness, soft or sharp letters, and the font. Ctrl +, − and 0 size the whole app. The browser version keeps its vault in `localStorage`.
 
 ## Controls
 
@@ -69,7 +71,9 @@ installed font (default Lato and Cascadia Code; `""` for the built-in ones); res
 | Connect | select an item, drag one of its four dots onto another item (or onto empty space for a new card) |
 | New card / text / group | double-click empty space or **N** / **T** / **G**, the toolbar, or right-click |
 | Put a file on a board | drag it from the tree onto the board |
-| Bookmark | right-click a file or folder in the tree → *Bookmark*; bookmarks list at the top of the tree. Shared with Obsidian (`.obsidian/bookmarks.json`) |
+| Find a file by name | *Find a file* at the top of the sidebar; **Enter** opens the first one, **Esc** clears it |
+| Fold the sidebar | click a folder, or a heading (*Pinned*, *Files*, *Kept by the app*). The app's own folders (`_attachments`, `_claude`, `_tasks`) are under *Kept by the app* |
+| Pin | right-click a file or folder in the sidebar → *Pin*; pinned ones are at the top. Shared with Obsidian, which calls them bookmarks (`.obsidian/bookmarks.json`) |
 | Image | toolbar *Image*; drag image files onto the board; **Ctrl+V** a screenshot, a copied image, or image files copied in Explorer. In a note, pasting or dropping puts the image where the pointer is |
 | Copy | select an item and **Ctrl+C** (or right-click → *Copy image* / *Copy text*): an image goes on the system clipboard at full size, to paste into other apps, the browser, or another board (pasting it back here reuses the same file instead of saving a copy); a card or text label copies its text, a link its URL |
 | Move / reorder files | drag a file or folder in the tree onto a folder to move it there (links and boards follow), or between rows to change the order. Hovering a closed folder while dragging opens it. The order is kept in `.workspace/state.json`; right-click a folder → *Sort by name* to go back to alphabetical |
@@ -107,7 +111,7 @@ Needs the [GitHub CLI](https://cli.github.com), signed in with `gh auth login`, 
 
 Write the task, then press *Run with Claude* in the side panel. It runs [Claude Code](https://docs.claude.com/en/docs/claude-code) in your project. The task moves to *Doing*, and to *Review* when Claude is finished.
 
-- **A conversation.** The side panel is a chat: what Claude says as it says it, every file it reads, edits with their diff, commands with their output (click one to open it). Write to it at any time; while it works, it sees your message at its next step. **Enter** sends, **Shift+Enter** is a new line, and you can paste images. *Stop* stops what it's doing, and you can carry on from there.
+- **A conversation.** The side panel is a chat: what Claude says as it says it, with its steps folded into a line in between. Click the line to see them, and a step for its output or diff. Images it looks at are shown (click for a large view), and what it's doing right now is above the box. Write to it at any time; while it works, it sees your message at its next step. **Enter** sends, **Shift+Enter** is a new line, and you can paste images: each is attached above the text, and its name goes in where you're writing (`[Pasted image 1]`), to say something about it. Click one to see it large. What you haven't sent yet is kept when the app closes. *Stop* stops what it's doing, and you can carry on from there.
 - **Splitting off tasks.** Claude can add tasks itself, and have another Claude start on one, when part of the work stands on its own. They show up in the Tasks tab, linked to the task they came from. A split-off task works in the same folder after the first one is done, or right away in its own copy. To keep this in hand, one conversation starts at most 6 tasks, and it goes at most two levels deep.
 
 - **Context.** Claude gets the title, the description, and the notes, images and board items it links to. It also knows the vault, and it works in the git project that holds the vault (or the vault itself if there's none).

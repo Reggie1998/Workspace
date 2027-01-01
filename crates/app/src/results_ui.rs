@@ -28,7 +28,7 @@ struct Editing {
     focus: bool,
 }
 
-const SIDE_BG: Color32 = Color32::from_rgb(27, 29, 34);
+const SIDE_BG: Color32 = Color32::from_gray(30);
 const NEW_TABLE: &str = "| Metric | Before | After |\n|---|---|---|\n|  |  |  |";
 
 fn key(text: &str) -> u64 {

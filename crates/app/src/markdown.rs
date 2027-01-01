@@ -16,6 +16,7 @@ use eframe::egui::{
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, LinkType, Options, Parser, Tag, TagEnd};
 
 use crate::images::TextureCache;
+use crate::reading::{body, letters, prose, row};
 use crate::render::ACCENT;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -458,22 +459,20 @@ pub struct MdCtx<'a> {
     pub images: Vec<(egui::Rect, String)>,
 }
 
-pub const BODY: f32 = 15.0;
-
 pub fn heading_size(l: u8) -> f32 {
-    match l {
-        1 => 27.0,
-        2 => 22.0,
-        3 => 19.0,
-        4 => 17.0,
-        _ => 15.5,
-    }
+    body() * [1.6, 1.4, 1.2, 1.1][(l as usize).clamp(1, 4) - 1]
+}
+
+/// The blank space between two blocks: about a line, on top of what's always between
+/// things.
+pub fn gap(ui: &egui::Ui) -> f32 {
+    (body() * 0.95 - ui.spacing().item_spacing.y).max(4.0)
 }
 
 fn rich(t: &str, s: Style, size: f32) -> RichText {
-    let mut r = RichText::new(t).size(size);
+    let mut r = prose(t, size);
     if s.bold {
-        r = r.strong();
+        r = r.strong().family(crate::theme::bold());
     }
     if s.italic {
         r = r.italics();
@@ -488,13 +487,14 @@ fn rich(t: &str, s: Style, size: f32) -> RichText {
     }
 }
 
-pub const GOOD: Color32 = Color32::from_rgb(110, 205, 140);
-pub const BAD: Color32 = Color32::from_rgb(240, 130, 110);
+pub const GOOD: Color32 = Color32::from_rgb(120, 213, 150);
+pub const BAD: Color32 = Color32::from_rgb(255, 160, 144);
 
 pub fn show(ui: &mut egui::Ui, blocks: &[Block], md: &mut MdCtx<'_>) {
     for (i, b) in blocks.iter().enumerate() {
         if i > 0 {
-            ui.add_space(6.0);
+            // (A list within a list follows right on.)
+            ui.add_space(if matches!(b, Block::List { .. }) && ui.spacing().item_spacing.y < 3.0 { 0.0 } else { gap(ui) });
         }
         show_block(ui, b, md);
     }
@@ -503,9 +503,9 @@ pub fn show(ui: &mut egui::Ui, blocks: &[Block], md: &mut MdCtx<'_>) {
 pub fn show_block(ui: &mut egui::Ui, b: &Block, md: &mut MdCtx<'_>) {
     match b {
         Block::Heading(l, v) => {
-            ui.add_space(if *l <= 2 { 10.0 } else { 4.0 });
+            ui.add_space(body() * if *l <= 2 { 0.7 } else { 0.4 });
             let title = plain(v);
-            let r = ui.label(RichText::new(&title).size(heading_size(*l)).strong());
+            let r = ui.label(prose(&title, heading_size(*l)).family(crate::theme::bold()));
             if md.scroll_to.as_deref() == Some(title.as_str()) {
                 r.scroll_to_me(Some(Align::TOP));
                 md.scroll_to = None;
@@ -514,11 +514,14 @@ pub fn show_block(ui: &mut egui::Ui, b: &Block, md: &mut MdCtx<'_>) {
                 ui.separator();
             }
         }
-        Block::Para(v) => show_para(ui, v, BODY, md),
+        Block::Para(v) => show_para(ui, v, body(), md),
         Block::List { start, items } => {
+            let between = ui.spacing().item_spacing.y;
+            ui.spacing_mut().item_spacing.y = between.min(4.0);
             for (n, item) in items.iter().enumerate() {
                 let row = ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.spacing_mut().interact_size.y = row(body()); // the box is beside its first line
                     match (item.task, start) {
                         (Some((done, offset)), _) => {
                             let mut d = done;
@@ -528,10 +531,10 @@ pub fn show_block(ui: &mut egui::Ui, b: &Block, md: &mut MdCtx<'_>) {
                             }
                         }
                         (None, Some(s)) => {
-                            ui.label(RichText::new(format!("{}.", s + n as u64)).size(BODY).weak());
+                            ui.label(prose(format!("{}.", s + n as u64), body()).weak());
                         }
                         (None, None) => {
-                            ui.label(RichText::new("•").size(BODY).weak());
+                            ui.label(prose("•", body()).weak());
                         }
                     }
                     ui.vertical(|ui| {
@@ -543,19 +546,20 @@ pub fn show_block(ui: &mut egui::Ui, b: &Block, md: &mut MdCtx<'_>) {
                     md.items.push((row.response.rect, item.span.clone()));
                 }
             }
+            ui.spacing_mut().item_spacing.y = between;
         }
         Block::Code { text, .. } => {
             egui::Frame::new()
-                .fill(Color32::from_rgb(22, 24, 28))
+                .fill(crate::theme::WELL)
                 .corner_radius(4.0)
                 .inner_margin(egui::Margin::same(10))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.add(egui::Label::new(RichText::new(text.trim_end()).monospace().size(13.5)).wrap());
+                    ui.add(egui::Label::new(prose(text.trim_end(), body() * 0.875).monospace()).wrap());
                 });
         }
         Block::Quote(inner) => {
-            let (color, title, body) = match callout(inner) {
+            let (color, title, said) = match callout(inner) {
                 Some((kind, title, first)) => {
                     let mut rest = inner[1..].to_vec();
                     if !first.is_empty() {
@@ -573,9 +577,9 @@ pub fn show_block(ui: &mut egui::Ui, b: &Block, md: &mut MdCtx<'_>) {
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     if let Some(t) = &title {
-                        ui.label(RichText::new(t).size(BODY).strong().color(color));
+                        ui.label(prose(t, body()).family(crate::theme::bold()).color(color));
                     }
-                    show(ui, &body, md);
+                    show(ui, &said, md);
                 });
             let rect = r.response.rect;
             ui.painter().line_segment(
@@ -642,12 +646,15 @@ fn show_table(ui: &mut egui::Ui, head: &[Vec<Inline>], rows: &[Vec<Vec<Inline>>]
 
     // Measure each column: its widest cell unwrapped, and its longest single word.
     let painter = ui.painter().clone();
-    let width_of = |t: &str, size: f32| painter.layout_no_wrap(t.to_owned(), FontId::proportional(size), Color32::WHITE).size().x;
+    let width_of = |t: &str, size: f32| {
+        painter.layout_no_wrap(t.to_owned(), FontId::proportional(size), Color32::WHITE).size().x + letters(size) * t.chars().count() as f32
+    };
     let mut min = vec![0.0f32; ncols];
     let mut natural = vec![0.0f32; ncols];
-    let cells = head.iter().map(|c| (c, BODY)).enumerate();
-    let body = rows.iter().flat_map(|r| r.iter().enumerate().map(|(i, c)| (i, (c, BODY - 1.0))));
-    for (col, (cell, size)) in cells.chain(body) {
+    let cells = head.iter().map(|c| (c, body())).enumerate();
+    let small = body() - 1.0;
+    let rest = rows.iter().flat_map(|r| r.iter().enumerate().map(|(i, c)| (i, (c, small))));
+    for (col, (cell, size)) in cells.chain(rest) {
         let text = plain(cell);
         for line in text.lines() {
             natural[col] = natural[col].max(width_of(line, size));
@@ -686,9 +693,9 @@ fn show_table(ui: &mut egui::Ui, head: &[Vec<Inline>], rows: &[Vec<Vec<Inline>>]
                                             ui.set_width(w - 2.0 * PAD_X);
                                             match row.get(col) {
                                                 Some(cell) if is_head => {
-                                                    ui.label(RichText::new(plain(cell)).size(BODY).strong());
+                                                    ui.label(prose(plain(cell), body()).strong());
                                                 }
-                                                Some(cell) => show_para(ui, cell, BODY - 1.0, md),
+                                                Some(cell) => show_para(ui, cell, small, md),
                                                 None => {}
                                             }
                                         });
@@ -763,7 +770,7 @@ fn show_para(ui: &mut egui::Ui, v: &[Inline], size: f32, md: &mut MdCtx<'_>) {
                     ui.label(rich(t, *s, size));
                 }
                 Inline::Code(t) => {
-                    ui.label(RichText::new(t).code().size(size - 1.5));
+                    ui.label(prose(t, size).code().size(size * 0.9));
                 }
                 Inline::Link { text, dest, wiki, style } => {
                     let resolved = !*wiki || (md.resolve)(dest.split('#').next().unwrap_or(dest)).is_some();
@@ -778,7 +785,7 @@ fn show_para(ui: &mut egui::Ui, v: &[Inline], size: f32, md: &mut MdCtx<'_>) {
                     }
                 }
                 Inline::Embed { dest, .. } => {
-                    if ui.link(RichText::new(format!("[{dest}]")).size(size)).clicked() {
+                    if ui.link(prose(format!("[{dest}]"), size)).clicked() {
                         md.clicks.push(MdClick::Wiki { target: dest.clone() });
                     }
                 }
@@ -802,7 +809,7 @@ fn show_embed(ui: &mut egui::Ui, dest: &str, alt: &str, wiki: bool, md: &mut MdC
     let file = target.split('#').next().unwrap_or(&target).to_owned();
     if dest.contains("://") {
         // An image on the web (GitHub issues have these): shown as a link, not downloaded.
-        if ui.link(RichText::new(format!("Image: {dest}")).size(BODY)).clicked() {
+        if ui.link(prose(format!("Image: {dest}"), body())).clicked() {
             md.clicks.push(MdClick::Url(dest.to_owned()));
         }
         return;
@@ -1002,7 +1009,7 @@ pub fn card_job(runs: &[Run], px: f32, ink: Color32, width: f32) -> LayoutJob {
         };
         match r.kind {
             RunKind::Body => {}
-            RunKind::Strong => f.color = Color32::WHITE,
+            RunKind::Strong => f.color = crate::theme::strong(),
             RunKind::Italic => f.italics = true,
             RunKind::Code => {
                 f.font_id = FontId::new(px * 0.9, FontFamily::Monospace);
@@ -1012,7 +1019,7 @@ pub fn card_job(runs: &[Run], px: f32, ink: Color32, width: f32) -> LayoutJob {
             RunKind::Dim => f.color = ink.gamma_multiply(0.65),
             RunKind::Heading(l) => {
                 f.font_id = FontId::new(px * [1.55, 1.35, 1.2, 1.1, 1.0, 1.0][(l as usize - 1).min(5)], FontFamily::Proportional);
-                f.color = Color32::WHITE;
+                f.color = crate::theme::strong();
             }
             RunKind::Gap => f.font_id = FontId::new(px * 0.45, FontFamily::Proportional),
         }

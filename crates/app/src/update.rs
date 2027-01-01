@@ -47,6 +47,7 @@ fn move_aside(exe: &Path) -> Option<PathBuf> {
     std::fs::create_dir(&dir).ok()?;
     // (Its own name: notifications and the task manager show it.)
     let (aside, copy) = (dir.join(exe.file_name()?), dir.join("new"));
+    let others = other_names(exe);
     let undo = || {
         let _ = std::fs::remove_file(&copy);
         let _ = std::fs::remove_dir(&dir);
@@ -60,7 +61,60 @@ fn move_aside(exe: &Path) -> Option<PathBuf> {
         undo();
         return None;
     }
+    // Cargo keeps the same file under a second name, and a build writes to that one. It gets
+    // a copy too. (And with one name left, the tidying above can't take a file that's in use.)
+    for other in others {
+        if std::fs::copy(&aside, &copy).is_err() || std::fs::rename(&copy, &other).is_err() {
+            log::warn!("{} is still the running program", other.display());
+            let _ = std::fs::remove_file(&copy);
+        }
+    }
     Some(aside)
+}
+
+/// The other names (hard links) of a file.
+#[cfg(windows)]
+fn other_names(file: &Path) -> Vec<PathBuf> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{FindClose, FindFirstFileNameW, FindNextFileNameW};
+    let Ok(file) = std::path::absolute(file) else { return Vec::new() };
+    // They come without their drive, which is the same for all.
+    let Some(std::path::Component::Prefix(drive)) = file.components().next() else { return Vec::new() };
+    let wide: Vec<u16> = file.as_os_str().encode_wide().chain([0]).collect();
+    let mut name = vec![0u16; 32 * 1024];
+    let mut out = Vec::new();
+    let mut add = |name: &[u16]| {
+        let end = name.iter().position(|c| *c == 0).unwrap_or(name.len());
+        let mut p = drive.as_os_str().to_owned();
+        p.push(std::ffi::OsString::from_wide(&name[..end]));
+        let p = PathBuf::from(p);
+        if !p.as_os_str().eq_ignore_ascii_case(file.as_os_str()) {
+            out.push(p);
+        }
+    };
+    // SAFETY: `wide` ends in a zero, `len` is how much fits in `name`, and the handle is closed once.
+    unsafe {
+        let mut len = name.len() as u32;
+        let h = FindFirstFileNameW(wide.as_ptr(), 0, &mut len, name.as_mut_ptr());
+        if h == INVALID_HANDLE_VALUE {
+            return out;
+        }
+        loop {
+            add(&name);
+            len = name.len() as u32;
+            if FindNextFileNameW(h, &mut len, name.as_mut_ptr()) == 0 {
+                break;
+            }
+        }
+        FindClose(h);
+    }
+    out
+}
+
+#[cfg(not(windows))]
+fn other_names(_: &Path) -> Vec<PathBuf> {
+    Vec::new()
 }
 
 /// Notices a new version of the program file.
@@ -151,6 +205,32 @@ mod tests {
         std::fs::write(&exe, "newer").unwrap();
         let next = move_aside(&exe).unwrap();
         assert!(!aside.exists() && next.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Cargo's own name for the program is free too, and what's running isn't tidied away.
+    #[cfg(windows)]
+    #[test]
+    fn a_running_program_can_be_built_again() {
+        let dir = std::env::temp_dir().join(format!("workspace-update-links-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("out")).unwrap();
+        let (exe, built) = (dir.join("workspace.exe"), dir.join("out/workspace.exe"));
+        let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/cmd.exe");
+        std::fs::copy(system, &built).unwrap();
+        std::fs::hard_link(&built, &exe).unwrap();
+        let mut c = std::process::Command::new(&exe);
+        c.args(["/d", "/q", "/k"]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null());
+        let mut running = c.spawn().unwrap();
+        assert!(std::fs::write(&built, "new").is_err(), "it's in use");
+
+        let aside = move_aside(&exe).expect("moved");
+        let writes = [std::fs::write(&built, "new"), std::fs::write(&exe, "new")];
+        let next = move_aside(&exe).expect("moved again");
+        let kept = aside.exists();
+        let _ = running.kill();
+        let _ = running.wait();
+        assert!(writes.iter().all(Result::is_ok), "{writes:?}");
+        assert!(kept && next.exists());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

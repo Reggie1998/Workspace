@@ -9,7 +9,7 @@
 //! read what the others are doing in a shared file, so tasks running side by side can
 //! keep out of each other's way.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -123,6 +123,8 @@ pub enum StepState {
 pub struct Step {
     pub verb: String,
     pub arg: String,
+    /// What it's for, in Claude's words ("Check the tests"). Commands come with this.
+    pub about: String,
     /// What came of it: a command and its output, or a diff. Not kept in the log.
     pub detail: String,
     pub diff: bool,
@@ -141,6 +143,14 @@ impl Step {
     pub fn is_say(&self) -> bool {
         self.verb == "Say"
     }
+    /// What it is, in plain words where Claude gave any.
+    pub fn title(&self) -> String {
+        match (self.about.is_empty(), self.arg.is_empty()) {
+            (false, _) => self.about.clone(),
+            (true, true) => self.verb.clone(),
+            (true, false) => format!("{} {}", self.verb, self.arg),
+        }
+    }
     /// In a line.
     fn markdown(&self) -> String {
         if self.arg.is_empty() {
@@ -148,7 +158,8 @@ impl Step {
         } else if self.is_say() {
             format!("*{}*", one_line(&self.arg, 140).replace('*', ""))
         } else {
-            format!("{} `{}`", self.verb, self.arg.replace('`', "'"))
+            let about = if self.about.is_empty() { String::new() } else { format!(" · {}", self.about) };
+            format!("{} `{}`{about}", self.verb, self.arg.replace('`', "'"))
         }
     }
     /// For the log: what was said in full, indented below its bullet.
@@ -178,7 +189,8 @@ fn parse_steps(text: &str) -> Vec<Step> {
         out.push(if saying {
             Step::say("")
         } else if let Some((verb, arg)) = l.split_once(" `") {
-            Step::new(verb, arg.trim_end_matches('`'))
+            let (arg, about) = arg.split_once("` · ").unwrap_or((arg.trim_end_matches('`'), ""));
+            Step { about: about.to_owned(), ..Step::new(verb, arg) }
         } else if l.starts_with('*') {
             Step::say(l.trim_matches('*')) // as older logs have it
         } else {
@@ -432,6 +444,8 @@ pub struct Task {
     pub rounds: Vec<Round>,
     /// The prompt (or reply) being typed.
     pub draft: String,
+    /// Images to send along with it.
+    pub images: Vec<Attached>,
     pub changed: BTreeSet<String>,
     /// What it's waiting for the user to allow or answer.
     pub asks: Vec<Ask>,
@@ -479,6 +493,15 @@ pub struct Task {
     saved_at: Option<Instant>,
     #[serde(skip)]
     version: u64,
+    /// When its latest step began, if the app was there to see it.
+    #[serde(skip)]
+    acting_since: Option<Instant>,
+    /// Everything said while the app was closed has been taken in.
+    #[serde(skip)]
+    caught_up: bool,
+    /// It was asked how much fits in its context.
+    #[serde(skip)]
+    asked_context: bool,
 }
 
 impl Default for Task {
@@ -500,6 +523,7 @@ impl Task {
             session: None,
             rounds: Vec::new(),
             draft: String::new(),
+            images: Vec::new(),
             changed: BTreeSet::new(),
             asks: Vec::new(),
             allowed: Vec::new(),
@@ -521,6 +545,9 @@ impl Task {
             urgent: false,
             unsaved: false,
             persisted: None,
+            acting_since: None,
+            caught_up: false,
+            asked_context: false,
             proc: None,
             dirty: true,
             saved_at: None,
@@ -570,7 +597,14 @@ impl Task {
         self.run.is_some()
     }
 
+    /// What it's doing right now, and for how long if that's known.
+    pub fn acting(&self) -> Option<(&Step, Option<Duration>)> {
+        let s = self.rounds.last()?.steps.iter().rev().take_while(|s| !s.is_say()).find(|s| s.state == StepState::Running)?;
+        Some((s, self.acting_since.map(|t| t.elapsed())))
+    }
+
     fn step(&mut self, s: Step) {
+        self.acting_since = self.caught_up.then(Instant::now);
         if let Some(r) = self.rounds.last_mut() {
             r.steps.push(s);
         }
@@ -626,6 +660,14 @@ impl Task {
             Some("assistant") => {
                 if !helper {
                     self.info.take_usage(&v["message"]["usage"]);
+                    // How full that makes it is known once a round is over; don't wait for it.
+                    if self.info.window == 0
+                        && !self.asked_context
+                        && let Some(p) = self.proc.as_ref()
+                    {
+                        p.ask("context", json!({"subtype": "get_context_usage"}));
+                        self.asked_context = true;
+                    }
                 }
                 if v["message"]["model"] == "<synthetic>"
                     && let Some(id) = v["uuid"].as_str()
@@ -832,7 +874,9 @@ impl Task {
             }
             "Grep" => Step::new("Search", format!("\"{}\"", s("pattern"))),
             "Glob" => Step::new("Find", s("pattern")),
-            "Bash" | "PowerShell" => Step { detail: format!("$ {}", s("command")), ..Step::new("Run", s("command")) },
+            "Bash" | "PowerShell" => {
+                Step { about: one_line(&s("description"), 140), detail: format!("$ {}", s("command")), ..Step::new("Run", s("command")) }
+            },
             "WebFetch" => Step::new("Fetch", s("url")),
             "WebSearch" => Step::new("Search the web", s("query")),
             "TodoWrite" => Step::new("Update its plan", ""),
@@ -1173,8 +1217,35 @@ fn remove_copy(project: &Path, copy: &WorkCopy) -> Result<(), String> {
     Ok(())
 }
 
+/// An image that goes along with a message. The text can speak of it as `[name]`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Attached {
+    /// In the vault.
+    pub path: String,
+    pub name: String,
+}
+
+impl Attached {
+    /// How the text speaks of it.
+    pub fn mark(&self) -> String {
+        format!("[{}]", self.name)
+    }
+}
+
+/// What's written but not sent yet, kept in `.workspace/drafts.json`.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Unsent {
+    text: String,
+    images: Vec<Attached>,
+}
+
 pub struct Tasks {
     tasks: HashMap<String, Task>,
+    /// By conversation, also those that aren't open.
+    unsent: BTreeMap<String, Unsent>,
+    /// Since when that's different from what's on disk.
+    unsent_changed: Option<Instant>,
     /// Card text for tasks this app is running, shown in place of the note.
     pub overlays: HashMap<String, NoteText>,
     ctx: egui::Context,
@@ -1193,8 +1264,11 @@ pub struct Tasks {
 
 impl Tasks {
     pub fn new(ctx: egui::Context, vault_root: PathBuf) -> Self {
+        let unsent = std::fs::read(drafts_file(&vault_root)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         let mut tasks = Self {
             tasks: HashMap::new(),
+            unsent,
+            unsent_changed: None,
             overlays: HashMap::new(),
             ctx,
             vault_root,
@@ -1209,6 +1283,44 @@ impl Tasks {
         };
         tasks.restore();
         tasks
+    }
+
+    fn put(&mut self, mut t: Task) {
+        if let Some(u) = self.unsent.get(&t.path) {
+            (t.draft, t.images) = (u.text.clone(), u.images.clone());
+        }
+        self.tasks.insert(t.path.clone(), t);
+    }
+
+    /// Save what's written but not sent: soon, or right `now`.
+    pub fn keep_unsent(&mut self, now: bool) {
+        for t in self.tasks.values().filter(|t| !t.elsewhere && t.status != Status::Draft) {
+            let none = t.draft.trim().is_empty() && t.images.is_empty();
+            let same = self.unsent.get(&t.path).map_or(none, |u| !none && u.text == t.draft && u.images == t.images);
+            if same {
+                continue;
+            }
+            if none {
+                self.unsent.remove(&t.path);
+            } else {
+                self.unsent.insert(t.path.clone(), Unsent { text: t.draft.clone(), images: t.images.clone() });
+            }
+            self.unsent_changed.get_or_insert_with(Instant::now);
+        }
+        let Some(since) = self.unsent_changed else { return };
+        const SOON: Duration = Duration::from_secs(1);
+        if !now && since.elapsed() < SOON {
+            return self.ctx.request_repaint_after(SOON);
+        }
+        self.unsent_changed = None;
+        let file = drafts_file(&self.vault_root);
+        let new = file.with_extension("new");
+        let saved = std::fs::create_dir_all(file.parent().unwrap_or(&file))
+            .and_then(|()| std::fs::write(&new, serde_json::to_vec_pretty(&self.unsent)?))
+            .and_then(|()| std::fs::rename(&new, &file));
+        if let Err(e) = saved {
+            log::warn!("couldn't save {}: {e}", file.display());
+        }
     }
 
     pub fn egui_ctx(&self) -> &egui::Context {
@@ -1276,7 +1388,7 @@ impl Tasks {
         }
         match Task::from_note(path, text, self.project()) {
             Some(t) => {
-                self.tasks.insert(path.to_owned(), t);
+                self.put(t);
                 true
             }
             None => false,
@@ -1288,6 +1400,9 @@ impl Tasks {
             t.path = to.to_owned();
             t.touch();
             self.tasks.insert(to.to_owned(), t);
+            if self.unsent.remove(from).is_some() {
+                self.unsent_changed = Some(Instant::now());
+            }
             self.overlays.remove(from);
             self.refresh_overlay(to);
         }
@@ -1296,6 +1411,9 @@ impl Tasks {
     pub fn forget(&mut self, path: &str) {
         if let Some(mut t) = self.tasks.remove(path) {
             kill(&mut t);
+        }
+        if self.unsent.remove(path).is_some() {
+            self.unsent_changed = Some(Instant::now());
         }
         self.overlays.remove(path);
     }
@@ -1348,6 +1466,7 @@ impl Tasks {
         t.title = title.to_owned();
         t.rounds.push(Round { prompt, ..Default::default() });
         t.draft.clear();
+        t.images.clear();
         t.context_note = context_note;
         t.error = None;
         t.pending = Some(msg);
@@ -1583,7 +1702,7 @@ impl Tasks {
         let p = Proc { run, idle: None, stopping: None };
         p.ask("start", json!({"subtype": "initialize", "sdkMcpServers": [SERVER]}));
         p.user(&msg);
-        (t.proc, t.read) = (Some(p), 0);
+        (t.proc, t.read, t.caught_up) = (Some(p), 0, true);
         t.info.helpers.clear();
         t.set_status(Status::Running);
         persist(t);
@@ -1598,7 +1717,7 @@ impl Tasks {
                 Some(c) => self.pick_up(t, c),
                 None => {
                     t.elsewhere = true;
-                    self.tasks.insert(t.path.clone(), t);
+                    self.put(t);
                 }
             }
         }
@@ -1621,7 +1740,7 @@ impl Tasks {
         }
         self.queue_no = self.queue_no.max(t.queue_no);
         t.touch();
-        self.tasks.insert(path.clone(), t);
+        self.put(t);
         if status == Status::Preparing {
             self.schedule(&path);
         }
@@ -1778,6 +1897,7 @@ impl Tasks {
                     Msg::Gone(why) => gone = Some(why),
                 }
             }
+            t.caught_up |= lines.is_empty();
             for (v, next) in &lines {
                 if v["type"] == "control_response" && v["response"]["request_id"] == "start" {
                     self.catalog.learn(&v["response"]["response"]);
@@ -1924,6 +2044,10 @@ fn retire(t: &mut Task) {
 }
 
 /// Keep the conversation as it is now, and how far Claude's words have been read.
+fn drafts_file(vault: &Path) -> PathBuf {
+    vault.join(".workspace").join("drafts.json")
+}
+
 fn persist(t: &mut Task) {
     (t.urgent, t.unsaved, t.persisted) = (false, false, Some(Instant::now()));
     let Some(dir) = t.run.clone().filter(|_| !t.elsewhere) else { return };
@@ -2120,7 +2244,11 @@ mod tests {
         t.session = Some("abc".into());
         t.rounds[0].steps = vec![Step::new("Read", "Assets/Roll.cs"), Step::say("Looking at **the** roll:\n\n- one\n## Steps\n  - two")];
         t.rounds[0].result = Some("Done it.".into());
-        t.rounds.push(Round { prompt: "Also the HUD".into(), steps: vec![Step::new("Edit", "Hud.cs")], result: None });
+        t.rounds.push(Round {
+            prompt: "Also the HUD".into(),
+            steps: vec![Step::new("Edit", "Hud.cs"), Step { about: "Build it · fast".into(), ..Step::new("Run", "dotnet build") }],
+            result: None,
+        });
         t.changed.insert("Assets/Roll.cs".into());
         t.allowed.push("Bash(dotnet build)".into());
         t.copy = Some(WorkCopy { path: "E:/Game.claude/roll".into(), branch: "claude/roll".into(), base: "abc123".into() });

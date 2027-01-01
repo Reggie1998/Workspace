@@ -6,10 +6,11 @@ use std::time::Duration;
 use eframe::egui::{self, Color32, RichText};
 
 use crate::app::{Action, WorkspaceApp};
-use crate::claude::{StepState, Status};
+use crate::claude::{Attached, StepState, Status};
 use crate::claude_info::{COMMANDS, Catalog, Command, Info, Mode, Setup, UNITY, WEB, capital, kit_label, short};
 use crate::claude_ui::{ClaudeCmd, prompt_id};
 use crate::markdown::{BAD, GOOD};
+use crate::previews::{image_name, split_images};
 use crate::render::ACCENT;
 
 const AMBER: Color32 = Color32::from_rgb(240, 190, 90);
@@ -69,7 +70,7 @@ fn choice(ui: &mut egui::Ui, on: bool, name: &str, about: &str) -> bool {
 
 fn bar(ui: &mut egui::Ui, f: f32) {
     let (r, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 5.0), egui::Sense::hover());
-    ui.painter().rect_filled(r, 2.5, Color32::from_gray(55));
+    ui.painter().rect_filled(r, 2.5, Color32::from_gray(80));
     let full = egui::Rect::from_min_size(r.min, egui::vec2(r.width() * f.clamp(0.0, 1.0), r.height()));
     ui.painter().rect_filled(full, 2.5, level(f));
 }
@@ -288,7 +289,7 @@ impl WorkspaceApp {
             let text = fill.map_or(String::new(), |f| format!("{:.0}%", f * 100.0));
             let b = ui.add(egui::Button::new((egui::Atom::custom(egui::IdSalt::new("ring"), egui::vec2(14.0, 14.0)), small(text))).frame_when_inactive(false));
             let ring = egui::pos2(b.rect.left() + ui.spacing().button_padding.x + 7.0, b.rect.center().y);
-            ui.painter().circle_stroke(ring, 5.5, egui::Stroke::new(2.0, Color32::from_gray(65)));
+            ui.painter().circle_stroke(ring, 5.5, egui::Stroke::new(2.0, Color32::from_gray(105)));
             if let Some(f) = fill {
                 let n = (f * 40.0).ceil().max(1.0) as usize;
                 let at = |i: usize| ring + 5.5 * egui::Vec2::angled(-std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * f * i as f32 / n as f32);
@@ -337,7 +338,12 @@ impl WorkspaceApp {
         for p in found {
             let name = p.strip_suffix(".md").unwrap_or(&p).to_owned();
             if ui.add(egui::Button::selectable(false, small(&name)).truncate()).clicked() {
-                if let Some(t) = self.claude.get_mut(log) {
+                if board_core::canvas_file::is_image_path(&p) {
+                    self.attach_image(ui.ctx(), log, p);
+                    q.clear();
+                    ui.close();
+                    continue;
+                } else if let Some(t) = self.claude.get_mut(log) {
                     let space = if t.draft.is_empty() || t.draft.ends_with(char::is_whitespace) { "" } else { " " };
                     t.draft += &format!("{space}[[{name}]] ");
                 }
@@ -348,6 +354,41 @@ impl WorkspaceApp {
         }
         ui.label(RichText::new("You can also paste an image, or copy a reference from a board.").size(12.0).weak());
         ui.data_mut(|d| d.insert_temp(id, q));
+    }
+
+    /// Send an image of the vault along with the next message.
+    /// Its name goes into the text where the cursor is, to write about it there.
+    pub fn attach_image(&mut self, ctx: &egui::Context, log: &str, path: String) {
+        let Some(t) = self.claude.get_mut(log) else { return };
+        let i = t.images.iter().position(|i| i.path == path).unwrap_or_else(|| {
+            let sent = t.rounds.iter().flat_map(|r| split_images(&r.prompt).1).filter_map(|i| i.name);
+            let taken: Vec<String> = sent.chain(t.images.iter().map(|i| i.name.clone())).collect();
+            t.images.push(Attached { name: image_name(&path, &taken), path });
+            t.images.len() - 1
+        });
+        let id = prompt_id(log);
+        let mut s = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
+        let n = t.draft.chars().count();
+        let sel = s.cursor.char_range().map_or(n..n, |r| r.as_sorted_char_range().start.0..r.as_sorted_char_range().end.0);
+        let byte = |c: usize| t.draft.char_indices().nth(c).map_or(t.draft.len(), |(b, _)| b);
+        let (from, to) = (byte(sel.start.min(n)), byte(sel.end.min(n)));
+        let space = |c: Option<char>| if c.is_some_and(|c| !c.is_whitespace()) { " " } else { "" };
+        let mark = format!("{}{} ", space(t.draft[..from].chars().next_back()), t.images[i].mark());
+        t.draft.replace_range(from..to, &mark);
+        let after = sel.start.min(n) + mark.chars().count();
+        s.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(after))));
+        s.store(ctx, id);
+        crate::previews::focus(ctx, id);
+    }
+
+    /// Take an image off the next message, and its name out of the text.
+    pub fn detach_image(&mut self, log: &str, i: usize) {
+        if let Some(t) = self.claude.get_mut(log)
+            && i < t.images.len()
+        {
+            let mark = t.images.remove(i).mark();
+            t.draft = t.draft.replace(&format!("{mark} "), "").replace(&mark, "");
+        }
     }
 
     /// Write on at the end of the draft.
@@ -387,7 +428,7 @@ impl WorkspaceApp {
             }
         }
         let first = at.saturating_sub(LISTED - 1);
-        egui::Frame::new().fill(Color32::from_rgb(30, 32, 37)).corner_radius(6.0).inner_margin(6).show(ui, |ui| {
+        egui::Frame::new().fill(crate::theme::PANEL).stroke(egui::Stroke::new(1.0, crate::theme::EDGE)).corner_radius(6.0).inner_margin(6).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 1.0;
             for (i, c) in list.iter().enumerate().skip(first).take(LISTED) {

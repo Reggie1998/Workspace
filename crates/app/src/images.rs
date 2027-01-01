@@ -143,6 +143,11 @@ impl TextureCache {
     /// The texture for an image file, decoding it if the per-frame budget allows.
     /// `None` means "not ready yet" (or unreadable): draw a placeholder.
     pub fn get(&mut self, ctx: &egui::Context, storage: &dyn Storage, path: &str, frame: u64) -> Option<Tex> {
+        self.get_with(ctx, path, frame, || storage.read(path))
+    }
+
+    /// The same for what `read` gives, remembered as `path`.
+    pub fn get_with(&mut self, ctx: &egui::Context, path: &str, frame: u64, read: impl FnOnce() -> Option<Vec<u8>>) -> Option<Tex> {
         match self.map.get_mut(path) {
             Some(Entry::Ready { tex, size, last_used }) => {
                 *last_used = frame;
@@ -157,7 +162,7 @@ impl TextureCache {
         }
         self.decoded_this_frame += 1;
 
-        let entry = match storage.read(path).and_then(|b| decode(&b)) {
+        let entry = match read().and_then(|b| decode(&b)) {
             Some((img, size)) => {
                 let options = TextureOptions {
                     mipmap_mode: Some(TextureFilter::Linear),

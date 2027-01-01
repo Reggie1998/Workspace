@@ -8,7 +8,21 @@
 use std::sync::Arc;
 
 use eframe::egui::{FontData, FontDefinitions, FontFamily};
+use crate::theme::add_bold;
 use fontique::{Collection, CollectionOptions, FontStyle, FontWeight, FontWidth};
+
+/// Fonts made for reading that computers tend to have, for the menu.
+const READABLE: [&str; 12] = [
+    "Lato", "Segoe UI", "Inter", "Atkinson Hyperlegible", "Verdana", "Calibri", "Tahoma", "Trebuchet MS", "Open Sans", "Roboto", "Georgia",
+    "Sitka Text",
+];
+
+static CHOICES: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+
+/// The ones that are installed, once fonts have been loaded.
+pub fn choices() -> &'static [&'static str] {
+    CHOICES.get().map_or(&[], Vec::as_slice)
+}
 
 /// Font definitions with `text` and `code` (installed font family names) in front.
 /// An empty or unknown name keeps egui's built-in font for that family.
@@ -19,9 +33,12 @@ pub fn load(text: &str, code: &str) -> FontDefinitions {
     let mut defs = FontDefinitions::default();
     let wanted = [(text, FontFamily::Proportional), (code, FontFamily::Monospace)];
     if wanted.iter().all(|(name, _)| name.trim().is_empty()) {
+        add_bold(&mut defs, None);
         return defs;
     }
     let mut collection = Collection::new(CollectionOptions { shared: false, system_fonts: true });
+    CHOICES.get_or_init(|| READABLE.into_iter().filter(|n| collection.family_by_name(n).is_some()).collect());
+    let mut bold = None;
     for (name, family) in wanted {
         let name = name.trim();
         if name.is_empty() {
@@ -40,9 +57,18 @@ pub fn load(text: &str, code: &str) -> FontDefinitions {
             continue;
         };
         log::info!("{family:?} font: {name}");
+        if family == FontFamily::Proportional
+            && let Some(face) = info.match_font(FontWidth::NORMAL, FontStyle::Normal, FontWeight::BOLD, false)
+            && let Some(blob) = face.load(None)
+        {
+            let name = format!("{name} bold");
+            defs.font_data.insert(name.clone(), Arc::new(FontData::from_blob(Arc::new(blob), face.index())));
+            bold = Some(name);
+        }
         defs.font_data.insert(name.to_owned(), Arc::new(FontData::from_blob(Arc::new(blob), face.index())));
         defs.families.entry(family).or_default().insert(0, name.to_owned());
     }
+    add_bold(&mut defs, bold);
     defs
 }
 
